@@ -294,6 +294,90 @@ def test_native_depth_catalog_preserves_logical_and_packed_capacities(width, cap
     assert config.decode_samples == 8 * width
 
 
+@pytest.mark.parametrize("command", ["export", "debug-serve", "bench"])
+@pytest.mark.parametrize("alias", ["qwen3.8-27b", "qwen3.8-27b-qad"])
+@pytest.mark.parametrize("body", ["mxfp8", "nvfp4"])
+def test_qwen38_dense_draft_body_quantization_cli_and_plan(command, alias, body):
+    from ignition import planning
+    from ignition.cli import parse_args
+    from ignition.cli.preparation import resolve_parameters
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterScope
+    from hyperflare_recipes.recipes import recipes
+    from hyperflare_recipes.recipes.qwen38_dense.bootstrap import PreparationConfig
+
+    default_args = parse_args([command, alias], recipes=recipes())
+    assert default_args.draft_body_quantization is None
+
+    args = parse_args([command, alias, "--draft-body-quantization", body], recipes=recipes())
+    assert args.draft_body_quantization == body
+
+    model = resolve(args.model)
+    gpus = (planning.Gpu(0, "SM120", "GPU-0", 96 << 30, 95 << 30, (12, 0)),)
+    params = replace(resolve_parameters(model, args), max_concurrency=1)
+    plan = planning.fit(model.recipe, model.checkpoint, gpus, parameters=params, reserve_bytes=0)
+    assert plan.parameters.draft_quantization.draft_body_quantization == body
+    assert plan.to_dict()["speculation"]["draft_body_quantization"] == body
+    ctx = plan.parameter_context
+    manifest = {key: (scope, value) for key, scope, value in plan.parameters.manifest_parameters(ctx)}
+    assert manifest["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, body)
+    repro = plan.parameters.reproduction_args(ctx)
+    assert "--draft-body-quantization" in repro
+    assert repro[repro.index("--draft-body-quantization") + 1] == body
+
+    # Explicit NVFP4 draft body overrides inherited online MXFP8 without duplicating manifest keys.
+    combined_args = parse_args(
+        [command, alias, "--online-mxfp8", "--draft-body-quantization", body], recipes=recipes(),
+    )
+    combined_params = replace(resolve_parameters(model, combined_args), max_concurrency=1)
+    combined_plan = planning.fit(model.recipe, model.checkpoint, gpus, parameters=combined_params, reserve_bytes=0)
+    combined_ctx = combined_plan.parameter_context
+    body_entries = [entry for entry in combined_plan.parameters.manifest_parameters(combined_ctx)
+                    if entry[0] == "speculation.draft_body_quantization"]
+    assert body_entries == [("speculation.draft_body_quantization", ParameterScope.DRAFT_WEIGHT, body)]
+
+    # Rejects disabled speculation and zero draft depth.
+    with pytest.raises(UsageError, match="positive learned draft depth"):
+        planning.fit(
+            model.recipe, model.checkpoint, gpus,
+            parameters=replace(params, speculation=None), reserve_bytes=0,
+        )
+    with pytest.raises(ValueError, match="requires DFlash2"):
+        PreparationConfig(parameters=replace(
+            PreparationConfig(draft_snapshot=Path("draft")).parameters,
+            speculation=None,
+            draft_quantization=replace(
+                PreparationConfig(draft_snapshot=Path("draft")).parameters.draft_quantization,
+                draft_body_quantization=body,
+            ),
+        ))
+
+
+def test_qwen38_dense_session_identity_separates_draft_body_quantization():
+    from hyperflare_recipes.recipes.qwen38_dense.bootstrap import session_identity
+
+    common = dict(
+        config={"hidden_size": 5120},
+        headers=["h0"],
+        draft={"hidden_size": 5120},
+        draft_headers=["d0"],
+        draft_block_size=8,
+        study_widths=(),
+        draft_head_quantization=None,
+    )
+    bf16_default = session_identity(**common, online_mxfp8=False, draft_body_quantization=None)
+    bf16_body_mxfp8 = session_identity(**common, online_mxfp8=False, draft_body_quantization="mxfp8")
+    bf16_body_nvfp4 = session_identity(**common, online_mxfp8=False, draft_body_quantization="nvfp4")
+    mxfp8_inherited = session_identity(**common, online_mxfp8=True, draft_body_quantization=None)
+    mxfp8_explicit = session_identity(**common, online_mxfp8=True, draft_body_quantization="mxfp8")
+    mxfp8_body_nvfp4 = session_identity(**common, online_mxfp8=True, draft_body_quantization="nvfp4")
+
+    # All five distinct target/draft quantization combinations produce distinct cache keys.
+    assert len({bf16_default, bf16_body_mxfp8, bf16_body_nvfp4, mxfp8_inherited, mxfp8_body_nvfp4}) == 5
+    # Explicit MXFP8 with --online-mxfp8 matches inherited MXFP8 because prepared weights are identical.
+    assert mxfp8_explicit == mxfp8_inherited
+
+
 @pytest.mark.parametrize("width", [0, 17, True])
 def test_continuation_rejects_unsupported_verification_capacity(config, width):
     from hyperflare_recipes.recipes.qwen38_dense.pool import continuation_layout

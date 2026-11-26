@@ -248,3 +248,249 @@ def test_functional_gated_norm_uses_each_runtime_live_count(monkeypatch):
         output = norm(hidden, gate, live=torch.tensor([count], dtype=torch.int32))
         assert torch.equal(output[:count], hidden[:count])
         assert not output[count:].any()
+
+
+@pytest.mark.parametrize("dynamic_metadata", [False, True])
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("z_3d", [False, True])
+def test_functional_fused_recovery_releases_operands_and_wires_verify_gated(
+    monkeypatch, dynamic_metadata, activation, weight_dtype, z_3d,
+):
+    warmups = []
+
+    def fake_warmup(kernel, args, grid, **options):
+        token = object()
+        warmups.append((kernel, grid, options, token))
+        return token
+
+    monkeypatch.setattr(gdn_recovery, "warmup_triton", fake_warmup)
+
+    tokens, sequences, keys, values, width = 8, 2, 1, 3, 4
+    mixed = torch.empty((tokens, (2 * keys + values) * 128), dtype=torch.bfloat16)
+    a, b = (torch.empty((tokens, values), dtype=torch.bfloat16) for _ in range(2))
+    A_log, dt_bias = torch.zeros(values), torch.ones(values)
+    state = torch.empty((4, values, 128, 128), dtype=torch.float32)
+    packed_z = torch.empty((tokens, values * 128 + 64), dtype=torch.bfloat16)
+    z = packed_z[:, :values * 128]
+    if z_3d:
+        z = z.view(tokens, values, 128)
+    norm_weight = torch.ones(128, dtype=weight_dtype)
+    output = torch.empty((tokens, values * 128), dtype=torch.bfloat16)
+    records = gdn_recovery.GDNLayerRecords.allocate(
+        (0,), sequences, torch.device("cpu"), key_heads=keys, value_heads=values, width=width,
+    )
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        state_indices=torch.tensor([[1, 0, 0, 0], [2, 0, 0, 0]], dtype=torch.int64),
+        num_seqs=torch.tensor([2], dtype=torch.int32),
+        num_tokens=torch.tensor([8], dtype=torch.int32),
+    )
+
+    owner = gdn_recovery.PreparedRecoveredRecurrence(
+        mixed_qkv=mixed, a=a, b=b, A_log=A_log, dt_bias=dt_bias, state=state,
+        metadata=metadata, output=output, records=records[0],
+        key_heads=keys, value_heads=values,
+        z=z, norm_weight=norm_weight, norm_eps=1e-6, norm_activation=activation,
+    )
+    assert owner.fused_norm is True
+    assert warmups[-1][0] is gdn_recovery._verify_gated.fn
+    assert warmups[-1][1] == (1, sequences * values, 1)
+    assert warmups[-1][2]["num_warps"] == 8
+    assert warmups[-1][2]["MAX_TOKENS"] == tokens
+    assert warmups[-1][2]["SEQUENCES"] == sequences
+    assert warmups[-1][2]["TAIL_STEPS"] == tokens // sequences
+    assert warmups[-1][2]["SILU_GATE"] is (activation == "silu")
+    assert warmups[-1][2]["BF16_WEIGHT"] is (weight_dtype == torch.bfloat16)
+    assert warmups[-1][2]["ROUND_NORMALIZED"] is True
+    assert warmups[-1][2]["WEIGHT_PER_HEAD"] is False
+
+    # Bound mode rejects runtime z/records.
+    with pytest.raises(ValueError, match="functional recovery"):
+        owner(z=z)
+
+    released = [weakref.ref(t) for t in (mixed, a, b, packed_z, output, records.delta, records.keys, records.decay)]
+    if dynamic_metadata:
+        released.extend(weakref.ref(t) for t in (metadata.query_start_loc, metadata.num_seqs, metadata.num_tokens))
+    assert owner.functional(dynamic_metadata=dynamic_metadata) is owner
+    assert owner.args is None and owner.prepare_args is None
+    del mixed, a, b, packed_z, z, output, records
+    if dynamic_metadata:
+        del metadata
+    gc.collect()
+    assert all(ref() is None for ref in released)
+
+    launches = []
+
+    def fake_launch(kernel, compiled, args, grid, **options):
+        launches.append((kernel, compiled, args, grid, options))
+        if kernel is gdn_recovery._verify_gated:
+            args[9].fill_(3)
+
+    monkeypatch.setattr(gdn_recovery, "launch_triton", fake_launch)
+
+    rt_mixed = torch.empty((tokens, (2 * keys + values) * 128), dtype=torch.bfloat16)
+    rt_a, rt_b = (torch.empty((tokens, values), dtype=torch.bfloat16) for _ in range(2))
+    rt_packed_z = torch.empty((tokens, values * 128 + 128), dtype=torch.bfloat16)
+    rt_z = rt_packed_z[:, :values * 128]
+    if z_3d:
+        rt_z = rt_z.view(tokens, values, 128)
+    rt_records = gdn_recovery.GDNLayerRecords.allocate(
+        (0,), sequences, torch.device("cpu"), key_heads=keys, value_heads=values, width=width,
+    )[0]
+    rt_meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 3, 5], dtype=torch.int32),
+        state_indices=torch.tensor([[1, 0, 0, 0], [2, 0, 0, 0]], dtype=torch.int64),
+        num_seqs=torch.tensor([2], dtype=torch.int32),
+        num_tokens=torch.tensor([5], dtype=torch.int32),
+    )
+
+    with pytest.raises(ValueError, match="gate operand z"):
+        owner(rt_mixed, rt_a, rt_b, records=rt_records, metadata=rt_meta if dynamic_metadata else None)
+
+    result = owner(
+        rt_mixed, rt_a, rt_b, z=rt_z, records=rt_records,
+        metadata=rt_meta if dynamic_metadata else None,
+    )
+    assert torch.equal(result, torch.full((tokens, values * 128), 3, dtype=torch.bfloat16))
+    assert len(launches) == 2
+    prep_launch, verify_launch = launches
+    assert prep_launch[0] is gdn_recovery._prepare_inputs
+    assert verify_launch[0] is gdn_recovery._verify_gated
+    assert verify_launch[1] is warmups[-1][3]
+    assert verify_launch[2][15].data_ptr() == rt_z.data_ptr()
+    assert verify_launch[2][16] is norm_weight
+    assert verify_launch[2][23] == rt_z.stride(0)
+    if dynamic_metadata:
+        assert verify_launch[2][17] is rt_meta.num_tokens
+
+
+def test_fused_recovery_validation_rejects_partial_or_invalid_norm_args(monkeypatch):
+    monkeypatch.setattr(gdn_recovery, "warmup_triton", lambda *args, **kwargs: object())
+    tokens, sequences, keys, values, width = 4, 1, 1, 3, 4
+    state = torch.empty((2, values, 128, 128), dtype=torch.float32)
+    base = dict(
+        mixed_qkv=torch.empty((tokens, (2 * keys + values) * 128), dtype=torch.bfloat16),
+        a=torch.empty((tokens, values), dtype=torch.bfloat16),
+        b=torch.empty((tokens, values), dtype=torch.bfloat16),
+        A_log=torch.zeros(values),
+        dt_bias=torch.zeros(values),
+        state=state,
+        metadata=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+            state_indices=torch.tensor([[1, 0, 0, 0]], dtype=torch.int64),
+            num_seqs=torch.tensor([1], dtype=torch.int32),
+            num_tokens=torch.tensor([4], dtype=torch.int32),
+        ),
+        output=torch.empty((tokens, values * 128), dtype=torch.bfloat16),
+        records=None,
+        key_heads=keys,
+        value_heads=values,
+    )
+    z = torch.empty((tokens, values * 128), dtype=torch.bfloat16)
+    w = torch.ones(128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="fused GDN output norm"):
+        gdn_recovery.PreparedRecoveredRecurrence(**base, z=z, norm_weight=w)
+    with pytest.raises(ValueError, match="fused GDN output norm"):
+        gdn_recovery.PreparedRecoveredRecurrence(**base, z=z, norm_weight=w, norm_eps=0.0)
+    with pytest.raises(ValueError, match="fused GDN output norm"):
+        gdn_recovery.PreparedRecoveredRecurrence(**base, z=z, norm_weight=w, norm_eps=1e-6, norm_activation="gelu")
+    with pytest.raises(ValueError, match="fused GDN output norm"):
+        gdn_recovery.PreparedRecoveredRecurrence(**base, z=z.float(), norm_weight=w, norm_eps=1e-6)
+
+
+@pytest.mark.parametrize("has_encoding", [False, True])
+def test_functional_gdn_uses_fused_recovery_unless_encoding_layout_present(has_encoding):
+    owner = object.__new__(gated_delta.PreparedGDN)
+    owner.tokens, owner.key_heads, owner.value_heads = 4, 1, 3
+    owner.module = SimpleNamespace(conv_dim=5 * 128)
+    owner.state = SimpleNamespace(convolution=None, recurrent=None)
+    owner.conv_plan = None
+    owner.chunked = None
+    owner.metadata = SimpleNamespace(num_tokens=torch.tensor([4], dtype=torch.int32))
+    owner.fused_recovery_norm = True
+    owner.encoding_layout = (
+        (((4, 3 * 128), torch.float8_e4m3fn), ((4, 12), torch.uint8), ((128, 12), torch.uint8))
+        if has_encoding else ()
+    )
+
+    recovered_calls = []
+    norm_calls = []
+
+    def fake_recovered(convolved, a, b, **kwargs):
+        recovered_calls.append(kwargs)
+        return torch.full((4, 3 * 128), 5, dtype=torch.bfloat16)
+
+    def fake_norm(recurrence, z, *, encoded_bases=None, live=None):
+        norm_calls.append((recurrence.shape, z.shape, encoded_bases, live))
+        return None if encoded_bases is not None else torch.full_like(recurrence, 9)
+
+    owner.recovered = fake_recovered
+    owner.output_norm = fake_norm
+
+    projected = torch.zeros((4, 5 * 128), dtype=torch.bfloat16)
+    z = torch.ones((4, 3 * 128), dtype=torch.bfloat16)
+    a = torch.zeros((4, 3), dtype=torch.bfloat16)
+    b = torch.zeros((4, 3), dtype=torch.bfloat16)
+
+    out, encoded = owner._functional_sequence(projected, z, a, b)
+    if has_encoding:
+        assert "z" not in recovered_calls[0]
+        assert len(norm_calls) == 1
+        assert encoded is not None and len(encoded) == 3
+        assert torch.equal(out, torch.full((4, 3 * 128), 5, dtype=torch.bfloat16))
+    else:
+        assert recovered_calls[0]["z"] is z
+        assert norm_calls == []
+        assert encoded is None
+        assert torch.equal(out, torch.full((4, 3 * 128), 5, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("fused_recovery_norm", [False, True])
+def test_bound_gdn_run_sequence_skips_output_norm_when_fused(fused_recovery_norm):
+    owner = object.__new__(gated_delta.PreparedGDN)
+    owner.scratch = SimpleNamespace()
+    owner.conv_binding = None
+    owner.fused_recovery_norm = fused_recovery_norm
+    calls = []
+    owner.recovered = lambda: calls.append("recovered")
+    owner.output_norm = lambda: calls.append("output_norm")
+    owner.run_sequence()
+    assert calls == (["recovered"] if fused_recovery_norm else ["recovered", "output_norm"])
+
+
+def test_gdn_commit_uses_tuned_64_row_8_warp_tiling(monkeypatch):
+    warmups = []
+
+    def fake_warmup(kernel, args, grid, **options):
+        warmups.append((kernel, grid, options))
+        return object()
+
+    monkeypatch.setattr(gdn_recovery, "warmup_triton", fake_warmup)
+    monkeypatch.setattr("ignition.preparation.persistent.persistent_empty",
+                        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device))
+
+    slots, layers, sequences, key_heads, value_heads, width = 3, 2, 4, 2, 6, 8
+    per_layer = value_heads * 128 * 128 * 4
+    backing = torch.zeros((slots, layers * per_layer), dtype=torch.uint8)
+    states = {
+        layer: backing[:, layer * per_layer:(layer + 1) * per_layer].view(torch.float32).view(slots, value_heads, 128, 128)
+        for layer in range(layers)
+    }
+    records = gdn_recovery.GDNLayerRecords.allocate(
+        range(layers), sequences, torch.device("cpu"), key_heads=key_heads, value_heads=value_heads, width=width,
+    )
+    metadata = SimpleNamespace(
+        query_start_loc=torch.zeros(sequences + 1, dtype=torch.int32),
+        state_indices=torch.zeros((sequences, width), dtype=torch.int64),
+        num_seqs=torch.zeros(1, dtype=torch.int32),
+    )
+    counts = torch.zeros(sequences, dtype=torch.int32)
+    commit = gdn_recovery.PreparedGDNCommit(
+        backing, states, records, metadata, counts, key_heads=key_heads, value_heads=value_heads,
+    )
+    assert commit.options["ROWS"] == gdn_recovery.COMMIT_ROWS == 64
+    assert commit.grid == (2, sequences, layers * value_heads)
+    assert warmups[0][0] is gdn_recovery._commit.fn
+    assert warmups[0][1] == (2, sequences, layers * value_heads)
+    assert warmups[0][2]["num_warps"] == 8 and warmups[0][2]["num_stages"] == 2

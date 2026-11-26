@@ -49,12 +49,16 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, progress=None, mtp=False, draft_snapshot=None,
-             online_mxfp8=False, draft_head_quantization=None, vision=False):
+             online_mxfp8=False, draft_head_quantization=None, draft_body_quantization=None, vision=False):
         from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
 
         config = ModelConfig.load(manifest.snapshot, vision=vision)
         if draft_head_quantization is not None and "lm_head" in config.quantization:
             raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
+        if draft_body_quantization not in (None, "mxfp8", "nvfp4"):
+            raise ValueError("draft body quantization must be mxfp8 or nvfp4")
+        if draft_body_quantization is not None and not mtp:
+            raise ValueError("draft body quantization requires DFlash2")
         if mtp:
             from .draft_config import load as load_draft_config
             config = replace(config, draft=load_draft_config(draft_snapshot, config))
@@ -195,7 +199,8 @@ class ModelWeights:
         if mtp:
             from hyperflare_recipes.components.dflash2_weights import DraftWeights
             draft = DraftWeights.load(draft_snapshot, config.draft, device, TensorParallelShard(0, 1),
-                                      progress=progress, online_mxfp8=online_mxfp8)
+                                      progress=progress, online_mxfp8=online_mxfp8,
+                                      body_quantization=draft_body_quantization)
             if draft_head_quantization is not None:
                 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 

@@ -400,14 +400,30 @@ class PreparedGDN:
         }
         self.recovered = None
         self.chunked = None
+        self.fused_recovery_norm = False
         if mode == "decode" and (records is not None or in_place):
             # Speculative verification records corrections and the round commits the accepted ones;
             # single-token rounds advance the committed state in place.
+            # Fuse gated RMSNorm directly into verification when no MXFP8 output encoding is attached.
+            self.fused_recovery_norm = self.output_encoding is None
+            norm_kwargs = (
+                dict(
+                    z=scratch.z,
+                    norm_weight=module.norm.weight,
+                    norm_eps=module.norm.variance_epsilon,
+                    norm_activation=module.norm.activation,
+                    round_normalized=True,
+                )
+                if self.fused_recovery_norm
+                else {}
+            )
             self.recovered = PreparedRecoveredRecurrence(
                 mixed_qkv=scratch.convolved_qkv, a=scratch.a, b=scratch.b, A_log=module.A_log,
-                dt_bias=module.dt_bias, state=state.recurrent, metadata=metadata, output=scratch.recurrence,
+                dt_bias=module.dt_bias, state=state.recurrent, metadata=metadata,
+                output=scratch.gated if self.fused_recovery_norm else scratch.recurrence,
                 records=records, key_heads=self.key_heads, value_heads=self.value_heads,
-                convolution=conv_args if fused_convolution else None, buffers=gdn_buffers)
+                convolution=conv_args if fused_convolution else None, buffers=gdn_buffers,
+                **norm_kwargs)
         elif mode == "decode":
             caps = gdn_decode.Caps(
                 device=self.device,
@@ -489,7 +505,7 @@ class PreparedGDN:
                 set_binding=set_recurrent_binding,
                 run_options={"eps": module.norm.variance_epsilon} if mode == "decode" else None,
             )
-        if mode != "decode" or self.recovered is not None:
+        if mode != "decode" or (self.recovered is not None and not self.fused_recovery_norm):
             # Qwen's gated norm, fused: it rounds normalized values to BF16 before weighting.
             self.output_norm = PreparedGatedRMSNorm(
                 scratch.recurrence.view(self.tokens, self.value_heads, 128),
@@ -571,6 +587,10 @@ class PreparedGDN:
                 metadata.num_seqs, metadata.num_tokens, state.convolution, convolved,
                 gathered, request_ids, None, self.conv_plan.handle)
         if self.recovered is not None:
+            if getattr(self, "fused_recovery_norm", False) and not self.encoding_layout:
+                gated = self.recovered(convolved, a, b, z=z, projected=projected, records=records,
+                                       metadata=runtime_metadata)
+                return gated.view(self.tokens, -1), None
             recurrence = self.recovered(convolved, a, b, projected=projected, records=records,
                                         metadata=runtime_metadata)
         elif self.chunked is not None:
@@ -677,7 +697,8 @@ class PreparedGDN:
             short_conv.run(self.conv_binding)
         if self.recovered is not None:
             self.recovered()
-            self.output_norm()
+            if not self.fused_recovery_norm:
+                self.output_norm()
         elif self.mode == "decode":
             gdn_decode.run(
                 self.recurrent_binding, eps=self.module.norm.variance_epsilon

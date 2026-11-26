@@ -384,7 +384,7 @@ class DraftQuantizationParameters(ParameterGroup):
         scope=ParameterScope.DRAFT_WEIGHT,
         requires_speculation=True,
         default_label="checkpoint precision",
-        help="prepare eligible DFlash2 draft-body projections as MXFP8 independently of"
+        help="prepare eligible DFlash2 draft-body projections in a quantized format independently of"
              " target and proposal-head precision",
     )
     markov_head_quantization: str | None = param(

@@ -44,6 +44,7 @@ class Qwen38DenseParameters(RecipeParameters):
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
+        draft_body_choices=("mxfp8", "nvfp4"),
     )
 
 

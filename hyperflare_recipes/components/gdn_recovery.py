@@ -35,9 +35,13 @@ from ignition.preparation.triton import launch_triton, warmup_triton
 # Verified tokens per round: the eight checkpoint columns of verification metadata.
 WINDOW = 8
 ROWS = 16
-# One warp per request, value head and value-row tile. The launch configuration
-# rides on the kernels so whole-forward compilation, which drops launch keywords, keeps it.
+COMMIT_ROWS = 64
+# Launch configurations ride on the kernels so whole-forward compilation, which drops
+# launch keywords, preserves the tuned warp count and pipeline depth.
 _CONFIG = triton.Config({}, num_warps=1, num_stages=2)
+_VERIFY_CONFIG = triton.Config({}, num_warps=2, num_stages=2)
+_FUSED_VERIFY_CONFIG = triton.Config({}, num_warps=8, num_stages=2)
+_COMMIT_CONFIG = triton.Config({}, num_warps=8, num_stages=2)
 _CONV_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 
 
@@ -129,7 +133,7 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
                 tl.store(Beta + (request * VALUE_HEADS + value_head) * WINDOW + positions, beta, live)
 
 
-@triton.autotune(configs=[_CONFIG], key=[])
+@triton.autotune(configs=[_VERIFY_CONFIG], key=[])
 @triton.jit
 def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, Delta, Keys, Decay, Queries, Beta,
             mixed_stride, a_stride, b_stride, state_stride, slot_stride,
@@ -194,7 +198,104 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
                 tl.store(State + offsets, state)
 
 
-@triton.autotune(configs=[_CONFIG], key=[])
+@triton.autotune(configs=[_FUSED_VERIFY_CONFIG], key=[])
+@triton.jit
+def _verify_gated(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output,
+                  Delta, Keys, Decay, Queries, Beta, Gate, NormWeight, NumTokens,
+                  mixed_stride, a_stride, b_stride, state_stride, slot_stride, gate_stride,
+                  KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
+                  WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr,
+                  MAX_TOKENS: tl.constexpr, SEQUENCES: tl.constexpr, TAIL_STEPS: tl.constexpr,
+                  NORM_EPS: tl.constexpr, ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr,
+                  SILU_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr,
+                  STATE_ALIGNMENT: tl.constexpr, IN_PLACE: tl.constexpr, PRECOMPUTED: tl.constexpr):
+    # One 8-warp CTA owns the complete 128x128 FP32 state of one (request, value_head),
+    # computing all 128 head output channels in registers and applying exact FP32 gated RMSNorm
+    # before writing the final BF16 output directly.
+    request_head = tl.program_id(1)
+    request = request_head // VALUE_HEADS
+    head = request_head % VALUE_HEADS
+    key_head = head // (VALUE_HEADS // KEY_HEADS)
+    rows = tl.arange(0, 128)
+    keys = tl.arange(0, 128)
+    live_tokens = tl.load(NumTokens)
+    if request < tl.load(NumSeqs):
+        start = tl.load(Starts + request)
+        end = tl.load(Starts + request + 1)
+        slot = tl.load(Slots + request * slot_stride).to(tl.int64)
+        if slot == 0:
+            # A null slot carries no state: its tokens decode to zero.
+            for position in tl.static_range(WINDOW):
+                if position < end - start:
+                    token = (start + position).to(tl.int64)
+                    tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows,
+                             tl.zeros((128,), tl.bfloat16))
+        else:
+            state_base = tl.multiple_of(slot * state_stride, STATE_ALIGNMENT)
+            offsets = state_base + head * (128 * 128) + rows[:, None] * 128 + keys[None, :]
+            state = tl.load(State + offsets)
+            norm_w = tl.load(NormWeight + (head * 128 if WEIGHT_PER_HEAD else 0) + rows).to(tl.float32)
+            if not PRECOMPUTED:
+                a_scale = tl.exp(tl.load(ALog + head).to(tl.float32))
+                bias = tl.load(DtBias + head).to(tl.float32)
+            for position in tl.range(0, WINDOW, loop_unroll_factor=1):
+                if position < end - start:
+                    token = (start + position).to(tl.int64)
+                    if PRECOMPUTED:
+                        q = tl.load(Queries + ((request * KEY_HEADS + key_head) * WINDOW + position) * 128 + keys)
+                        k = tl.load(Keys + ((request * KEY_HEADS + key_head) * RECORD_WIDTH + position) * 128 + keys)
+                        decay = tl.load(Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position)
+                        beta = tl.load(Beta + (request * VALUE_HEADS + head) * WINDOW + position).to(tl.float32)
+                    else:
+                        q = tl.load(Mixed + token * mixed_stride + key_head * 128 + keys).to(tl.float32)
+                        k = tl.load(Mixed + token * mixed_stride + KEY_HEADS * 128 + key_head * 128 + keys).to(tl.float32)
+                        q = q * tl.rsqrt(tl.sum(q * q, 0) + 1.0e-6) * SCALE
+                        k = k * tl.rsqrt(tl.sum(k * k, 0) + 1.0e-6)
+                        a = tl.load(A + token * a_stride + head).to(tl.float32) + bias
+                        softplus = tl.where(a <= 20.0, libdevice.log1p(tl.exp(a)), a)
+                        decay = tl.exp(-a_scale * softplus)
+                        gate_b = tl.load(B + token * b_stride + head).to(tl.float32)
+                        beta = (1.0 / (1.0 + tl.exp(-gate_b))).to(tl.bfloat16).to(tl.float32)
+                    value = tl.load(Mixed + token * mixed_stride + 2 * KEY_HEADS * 128 + head * 128 + rows).to(tl.float32)
+                    state = state * decay
+                    delta = (value - tl.sum(state * k[None, :], 1)) * beta
+                    state = state + delta[:, None] * k[None, :]
+                    output = tl.sum(state * q[None, :], 1)
+                    # Preserve BF16 intermediate rounding before FP32 RMS statistics,
+                    # BF16 normalized-value rounding, and FP32 gate evaluation.
+                    hidden = output.to(tl.bfloat16).to(tl.float32)
+                    variance = tl.sum(hidden * hidden, 0) / 128.0
+                    hidden = hidden * tl.rsqrt(variance + NORM_EPS)
+                    if ROUND_NORMALIZED:
+                        hidden = hidden.to(tl.bfloat16)
+                        if BF16_WEIGHT:
+                            hidden = (hidden * norm_w).to(tl.bfloat16).to(tl.float32)
+                        else:
+                            hidden = norm_w * hidden.to(tl.float32)
+                    else:
+                        hidden = norm_w * hidden
+                    z_val = tl.load(Gate + token * gate_stride + head * 128 + rows).to(tl.float32)
+                    z_gate = z_val * tl.sigmoid(z_val) if SILU_GATE else tl.sigmoid(z_val)
+                    gated = tl.where(token < live_tokens, hidden * z_gate, 0.0).to(tl.bfloat16)
+                    tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows, gated)
+                    if not IN_PLACE:
+                        tl.store(Delta + ((request * VALUE_HEADS + head) * RECORD_WIDTH + position) * 128 + rows, delta)
+                        if not PRECOMPUTED:
+                            if head % (VALUE_HEADS // KEY_HEADS) == 0:
+                                tl.store(Keys + ((request * KEY_HEADS + key_head) * RECORD_WIDTH + position) * 128 + keys, k)
+                            tl.store(Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position, decay)
+            if IN_PLACE:
+                tl.store(State + offsets, state)
+    # Zero inactive tail rows [live_tokens, MAX_TOKENS), matching PreparedGatedRMSNorm.
+    if live_tokens < MAX_TOKENS:
+        for step in tl.range(0, TAIL_STEPS, loop_unroll_factor=1):
+            tok = request + step * SEQUENCES
+            if (tok >= live_tokens) & (tok < MAX_TOKENS):
+                tl.store(Output + tok.to(tl.int64) * (VALUE_HEADS * 128) + head * 128 + rows,
+                         tl.zeros((128,), tl.bfloat16))
+
+
+@triton.autotune(configs=[_COMMIT_CONFIG], key=[])
 @triton.jit
 def _commit(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeqs, state_stride, slot_stride,
             ROWS_CAPACITY: tl.constexpr, KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr,
@@ -277,14 +378,17 @@ class PreparedRecoveredRecurrence:
     Column zero of the verification metadata names each request's committed state
     row; records are indexed by the request's row in the round, so they hold one
     entry per request the round can verify.
-    Output is the recurrence before the gated output norm.
+    Output is the recurrence before the gated output norm, or the gated normalized
+    BF16 output when ``z``, ``norm_weight``, and ``norm_eps`` are supplied.
 
     Without records, the recurrence advances the committed state in place: a
     single-token round has no drafts, so its token is accepted whenever it is emitted.
     """
 
     def __init__(self, *, mixed_qkv, a, b, A_log, dt_bias, state, metadata, output, records: GDNRecords | None,
-                 key_heads: int, value_heads: int, convolution=None, buffers=None):
+                 key_heads: int, value_heads: int, convolution=None, buffers=None,
+                 z=None, norm_weight=None, norm_eps: float | None = None,
+                 norm_activation: str = "sigmoid", round_normalized: bool = True):
         sequences = metadata.query_start_loc.numel() - 1
         width = metadata.state_indices.shape[1]
         record_width = width if records is None else records.delta.shape[2]
@@ -298,6 +402,28 @@ class PreparedRecoveredRecurrence:
                 or mixed_qkv.stride(1) != 1 or a.stride(1) != 1 or b.stride(1) != 1):
             raise ValueError("recovered GDN verification requires packed FP32 state slots, contiguous BF16 "
                              "output and per-request records for its head geometry")
+        fused_norm = z is not None or norm_weight is not None or norm_eps is not None
+        if fused_norm:
+            tokens = output.shape[0]
+            if (z is None or norm_weight is None or norm_eps is None
+                    or type(norm_eps) not in (int, float) or not math.isfinite(norm_eps) or norm_eps <= 0
+                    or norm_activation not in ("sigmoid", "silu")):
+                raise ValueError("fused GDN output norm requires gate z, norm weight, positive finite eps, "
+                                 "and sigmoid or silu activation")
+            z_valid = (
+                z.dtype == torch.bfloat16 and z.device == state.device
+                and (
+                    (z.ndim == 2 and tuple(z.shape) == (tokens, value_heads * 128) and z.stride(1) == 1)
+                    or (z.ndim == 3 and tuple(z.shape) == (tokens, value_heads, 128) and z.stride()[1:] == (128, 1))
+                )
+            )
+            if (not z_valid or norm_weight.shape not in ((128,), (value_heads, 128))
+                    or norm_weight.dtype not in (torch.bfloat16, torch.float32)
+                    or not norm_weight.is_contiguous() or norm_weight.device != state.device
+                    or metadata.num_tokens.shape != (1,) or metadata.num_tokens.device != state.device):
+                raise ValueError("fused GDN output norm requires BF16 gate rows, a [128] or [heads, 128] "
+                                 "norm weight, and a device live token count")
+            z = z.view(tokens, value_heads * 128)
         slots = metadata.state_indices[:, 0]
         # In place, the record operands are never stored through; the state stands in for them.
         delta, keys, decay = (state, state, state) if records is None else (records.delta, records.keys, records.decay)
@@ -312,6 +438,7 @@ class PreparedRecoveredRecurrence:
         queries, beta = (prepared["queries"], prepared["beta"]) if precomputed else (state, state)
         self.prepare_args = None
         self.fused_convolution = convolution is not None
+        self.fused_norm = fused_norm
         if precomputed:
             prepare_kernel = _prepare_inputs
             prepare_config = _CONFIG
@@ -348,24 +475,58 @@ class PreparedRecoveredRecurrence:
             self.prepare_compiled = warmup_triton(prepare_kernel.fn, self.prepare_args, self.prepare_grid,
                                                 num_warps=prepare_config.num_warps, num_stages=prepare_config.num_stages,
                                                 **self.prepare_options)
-        self.args = (mixed_qkv, a, b, A_log, dt_bias, state, metadata.query_start_loc, slots, metadata.num_seqs,
-                     output, delta, keys, decay, queries, beta, mixed_qkv.stride(0), a.stride(0),
-                     b.stride(0), state.stride(0), metadata.state_indices.stride(0))
-        verify_rows = 8 if precomputed or sequences * value_heads >= 192 else 4
-        self.options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
-                        "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows, "IN_PLACE": records is None, "PRECOMPUTED": precomputed}
-        self.grid = (128 // verify_rows, sequences * value_heads, 1)
-        self.compiled = warmup_triton(_verify.fn, self.args, self.grid, num_warps=_CONFIG.num_warps,
-                                      num_stages=_CONFIG.num_stages, **self.options)
+        if fused_norm:
+            tokens = output.shape[0]
+            state_alignment = math.gcd(4, state.data_ptr() // 4, state.stride(0)) if state.data_ptr() % 4 == 0 else 1
+            self.args = (mixed_qkv, a, b, A_log, dt_bias, state, metadata.query_start_loc, slots, metadata.num_seqs,
+                         output, delta, keys, decay, queries, beta, z, norm_weight, metadata.num_tokens,
+                         mixed_qkv.stride(0), a.stride(0), b.stride(0), state.stride(0),
+                         metadata.state_indices.stride(0), z.stride(0))
+            self.options = {
+                "KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
+                "WINDOW": width, "RECORD_WIDTH": record_width,
+                "MAX_TOKENS": tokens, "SEQUENCES": sequences,
+                "TAIL_STEPS": (tokens + sequences - 1) // sequences,
+                "NORM_EPS": float(norm_eps), "ROUND_NORMALIZED": bool(round_normalized),
+                "BF16_WEIGHT": norm_weight.dtype == torch.bfloat16,
+                "SILU_GATE": norm_activation == "silu",
+                "WEIGHT_PER_HEAD": norm_weight.ndim == 2,
+                "STATE_ALIGNMENT": state_alignment,
+                "IN_PLACE": records is None, "PRECOMPUTED": precomputed,
+            }
+            self.grid = (1, sequences * value_heads, 1)
+            self.compiled = warmup_triton(_verify_gated.fn, self.args, self.grid,
+                                          num_warps=_FUSED_VERIFY_CONFIG.num_warps,
+                                          num_stages=_FUSED_VERIFY_CONFIG.num_stages, **self.options)
+        else:
+            self.args = (mixed_qkv, a, b, A_log, dt_bias, state, metadata.query_start_loc, slots, metadata.num_seqs,
+                         output, delta, keys, decay, queries, beta, mixed_qkv.stride(0), a.stride(0),
+                         b.stride(0), state.stride(0), metadata.state_indices.stride(0))
+            verify_rows = 16 if precomputed or sequences * value_heads >= 192 else 8
+            self.options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
+                            "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows,
+                            "IN_PLACE": records is None, "PRECOMPUTED": precomputed}
+            self.grid = (128 // verify_rows, sequences * value_heads, 1)
+            self.compiled = warmup_triton(_verify.fn, self.args, self.grid, num_warps=_VERIFY_CONFIG.num_warps,
+                                          num_stages=_VERIFY_CONFIG.num_stages, **self.options)
 
     def functional(self, *, dynamic_metadata=False):
         """Receive correction records from the enclosing round instead of retaining them."""
         if self.args is None:
             return self
-        (mixed, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
-         output, delta, keys, decay, queries, beta, _, _, _, state_stride, slot_stride) = self.args
-        self.persistent = (A_log, dt_bias, state, None if dynamic_metadata else starts,
-                           None if dynamic_metadata else slots, None if dynamic_metadata else num_seqs)
+        fused_norm = getattr(self, "fused_norm", False)
+        if fused_norm:
+            (mixed, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
+             output, delta, keys, decay, queries, beta, z, norm_weight, num_tokens,
+             _, _, _, state_stride, slot_stride, _) = self.args
+            self.persistent = (A_log, dt_bias, state, None if dynamic_metadata else starts,
+                               None if dynamic_metadata else slots, None if dynamic_metadata else num_seqs,
+                               norm_weight, None if dynamic_metadata else num_tokens)
+        else:
+            (mixed, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
+             output, delta, keys, decay, queries, beta, _, _, _, state_stride, slot_stride) = self.args
+            self.persistent = (A_log, dt_bias, state, None if dynamic_metadata else starts,
+                               None if dynamic_metadata else slots, None if dynamic_metadata else num_seqs)
         self.record_layout = (None if self.options["IN_PLACE"] else tuple(
             (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype) for tensor in (delta, keys, decay)))
         self.output_shape = tuple(output.shape)
@@ -378,17 +539,32 @@ class PreparedRecoveredRecurrence:
         self.prepare_args = None
         return self
 
-    def __call__(self, mixed_qkv=None, a=None, b=None, *, projected=None, records=None, metadata=None):
+    def __call__(self, mixed_qkv=None, a=None, b=None, *, z=None, projected=None, records=None, metadata=None):
         args, prepare_args = self.args, self.prepare_args
+        fused_norm = getattr(self, "fused_norm", False)
         output = None
         if args is None:
             if mixed_qkv is None or a is None or b is None:
                 raise ValueError("functional GDN recovery requires QKV and gate operands")
-            A_log, dt_bias, state, starts, slots, num_seqs = self.persistent
-            if metadata is not None:
-                starts, slots, num_seqs = metadata.query_start_loc, metadata.state_indices[:, 0], metadata.num_seqs
-            if starts is None or slots is None or num_seqs is None:
-                raise ValueError("functional GDN recovery requires metadata at invocation")
+            if fused_norm:
+                if z is None:
+                    raise ValueError("functional fused GDN recovery requires gate operand z")
+                A_log, dt_bias, state, starts, slots, num_seqs, norm_weight, num_tokens = self.persistent
+                if metadata is not None:
+                    starts, slots, num_seqs, num_tokens = (
+                        metadata.query_start_loc, metadata.state_indices[:, 0],
+                        metadata.num_seqs, metadata.num_tokens,
+                    )
+                if starts is None or slots is None or num_seqs is None or num_tokens is None:
+                    raise ValueError("functional GDN recovery requires metadata at invocation")
+                if z.ndim == 3:
+                    z = z.view(self.output_shape)
+            else:
+                A_log, dt_bias, state, starts, slots, num_seqs = self.persistent
+                if metadata is not None:
+                    starts, slots, num_seqs = metadata.query_start_loc, metadata.state_indices[:, 0], metadata.num_seqs
+                if starts is None or slots is None or num_seqs is None:
+                    raise ValueError("functional GDN recovery requires metadata at invocation")
             if self.record_layout is None:
                 if records is not None:
                     raise ValueError("in-place GDN recurrence does not produce correction records")
@@ -417,10 +593,15 @@ class PreparedRecoveredRecurrence:
                         operands = (*operands[:2], metadata.convolution_slots, metadata.fresh,
                                     metadata.accepted_tokens, metadata.num_tokens)
                     prepare_args += (projected, *operands)
-            args = (mixed_qkv, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
-                    output, delta, keys, decay, queries, beta, mixed_qkv.stride(0), a.stride(0),
-                    b.stride(0), *self.state_strides)
-        elif records is not None:
+            if fused_norm:
+                args = (mixed_qkv, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
+                        output, delta, keys, decay, queries, beta, z, norm_weight, num_tokens,
+                        mixed_qkv.stride(0), a.stride(0), b.stride(0), *self.state_strides, z.stride(0))
+            else:
+                args = (mixed_qkv, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
+                        output, delta, keys, decay, queries, beta, mixed_qkv.stride(0), a.stride(0),
+                        b.stride(0), *self.state_strides)
+        elif records is not None or z is not None:
             raise ValueError("runtime GDN correction records require functional recovery")
         if prepare_args is not None:
             if self.fused_convolution:
@@ -429,7 +610,7 @@ class PreparedRecoveredRecurrence:
             else:
                 launch_triton(_prepare_inputs, self.prepare_compiled, prepare_args,
                               self.prepare_grid, **self.prepare_options)
-        launch_triton(_verify, self.compiled, args, self.grid, **self.options)
+        launch_triton(_verify_gated if fused_norm else _verify, self.compiled, args, self.grid, **self.options)
         return output
 
 
@@ -462,10 +643,10 @@ class PreparedGDNCommit:
         self.args = (floats, offsets, records.delta, records.keys, records.decay, metadata.state_indices[:, 0],
                      counts, metadata.num_seqs, floats.stride(0), metadata.state_indices.stride(0))
         self.options = {"ROWS_CAPACITY": records.delta.shape[1], "KEY_HEADS": key_heads, "VALUE_HEADS": value_heads,
-                        "WINDOW": metadata.state_indices.shape[1], "RECORD_WIDTH": records.delta.shape[3], "ROWS": ROWS, "STATE_ALIGNMENT": state_alignment}
-        self.grid = (128 // ROWS, counts.numel(), len(records.layers) * value_heads)
-        self.compiled = warmup_triton(_commit.fn, self.args, self.grid, num_warps=_CONFIG.num_warps,
-                                      num_stages=_CONFIG.num_stages, **self.options)
+                        "WINDOW": metadata.state_indices.shape[1], "RECORD_WIDTH": records.delta.shape[3], "ROWS": COMMIT_ROWS, "STATE_ALIGNMENT": state_alignment}
+        self.grid = (128 // COMMIT_ROWS, counts.numel(), len(records.layers) * value_heads)
+        self.compiled = warmup_triton(_commit.fn, self.args, self.grid, num_warps=_COMMIT_CONFIG.num_warps,
+                                      num_stages=_COMMIT_CONFIG.num_stages, **self.options)
 
     def functional(self, *, session=None, dynamic_metadata=False):
         """Keep state and layer indexing while consuming round-local records and counts."""

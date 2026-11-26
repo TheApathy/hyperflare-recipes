@@ -96,6 +96,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -144,6 +148,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("draft head quantization must be mxfp8 or nvfp4")
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("draft head quantization requires DFlash2")
+        if self.draft_body_quantization not in (None, "mxfp8", "nvfp4"):
+            raise ValueError("draft body quantization must be mxfp8 or nvfp4")
+        if self.draft_body_quantization is not None and not self.mtp:
+            raise ValueError("draft body quantization requires DFlash2")
         if self.mtp and self.draft_snapshot is None:
             raise ValueError("Qwen DFlash2 preparation requires a draft checkpoint")
         parallel_speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity,
@@ -188,7 +196,7 @@ class PreparationConfig(BasePreparationConfig):
 
 
 def session_identity(*, config, headers, draft, draft_headers, draft_block_size, study_widths,
-                     online_mxfp8, draft_head_quantization, vision=None):
+                     online_mxfp8, draft_head_quantization, draft_body_quantization=None, vision=None):
     """Tuning identity of one preparation.
 
     ``vision`` is the prepared image declaration, or ``None`` for a text-only
@@ -197,6 +205,8 @@ def session_identity(*, config, headers, draft, draft_headers, draft_block_size,
     capacities and names the version-2 graph inputs, which add prompt positions
     and vision graphs.
     """
+    inherited_draft_body = "mxfp8" if online_mxfp8 else None
+    effective_draft_body = inherited_draft_body if draft_body_quantization is None else draft_body_quantization
     return hashlib.sha256(json.dumps({
         "config": config, "headers": headers,
         "draft": draft,
@@ -205,6 +215,8 @@ def session_identity(*, config, headers, draft, draft_headers, draft_block_size,
         **({} if not study_widths else {"speculation_study_blocks": study_widths}),
         "online_mxfp8": online_mxfp8,
         "draft_head_quantization": draft_head_quantization,
+        **({} if effective_draft_body == inherited_draft_body
+           else {"draft_body_quantization": effective_draft_body}),
         **({} if vision is None else {"vision": vision}),
         "contract": ("qwen38-dense.graph-inputs.v1" if vision is None
                      else "qwen38-dense.graph-inputs.v2")}, sort_keys=True).encode()).hexdigest()
@@ -255,6 +267,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
         draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
         draft_head_quantization=config.draft_head_quantization,
+        draft_body_quantization=config.draft_body_quantization,
         vision=config.image_concurrency > 0)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -300,6 +313,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             draft_block_size=config.verification_width if config.mtp else None,
             study_widths=study_widths, online_mxfp8=config.online_mxfp8,
             draft_head_quantization=config.draft_head_quantization,
+            draft_body_quantization=config.draft_body_quantization,
             vision=(None if not patches else {"image_slots": config.image_concurrency,
                                               "patch_capacities": patches}))
         session = RecordedPreparationSession(

@@ -269,3 +269,29 @@ def test_quantized_load_plan_never_loads_replaced_individual_projections(checkpo
         assert ("qkv",) not in groups and ("z",) not in groups
     if "qkvzba" in expected:
         assert groups == [("qkv", "z", "b", "a")]
+
+
+def test_qwen38_dense_model_weights_forwards_draft_body_quantization(checkpoint, monkeypatch):
+    from hyperflare_recipes.components import dflash2_weights
+    from hyperflare_recipes.recipes.qwen38_dense import draft_config
+
+    manifest, _, _ = checkpoint
+    with pytest.raises(ValueError, match="requires DFlash2"):
+        weights.ModelWeights.load(manifest, "cpu", mtp=False, draft_body_quantization="nvfp4")
+    with pytest.raises(ValueError, match="mxfp8 or nvfp4"):
+        weights.ModelWeights.load(manifest, "cpu", mtp=True, draft_body_quantization="fp8")
+
+    monkeypatch.setattr(draft_config, "load", lambda snapshot, config: SimpleNamespace(layers=1))
+    seen = []
+
+    def load_draft(snapshot, cfg, device, shard, **kwargs):
+        seen.append(kwargs)
+        return SimpleNamespace(tag="draft")
+
+    monkeypatch.setattr(dflash2_weights.DraftWeights, "load", load_draft)
+    loaded = weights.ModelWeights.load(
+        manifest, "cpu", mtp=True, draft_snapshot="draft",
+        online_mxfp8=False, draft_body_quantization="nvfp4",
+    )
+    assert loaded.draft.tag == "draft"
+    assert seen == [dict(progress=None, online_mxfp8=False, body_quantization="nvfp4")]

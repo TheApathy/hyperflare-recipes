@@ -196,6 +196,21 @@ def test_compilation_sees_every_recovery_store():
         "Counts", "NumSeqs"), {**geometry, "ROWS_CAPACITY": 3, "state_stride": 1, "slot_stride": 1, "STATE_ALIGNMENT": 1})
     # The analysis may conservatively report every operand; it must include the state backing.
     assert "State" in commit
+    for in_place, precomputed, stores in ((False, False, {"Output", "Delta", "Keys", "Decay"}),
+                                         (False, True, {"Output", "Delta"}),
+                                         (True, False, {"Output", "State"})):
+        gated = mutated(gdn_recovery._verify_gated, (
+            "Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots", "NumSeqs", "Output",
+            "Delta", "Keys", "Decay", "Queries", "Beta", "Gate", "NormWeight", "NumTokens",
+        ), {
+            "KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "SCALE": 0.1,
+            "WINDOW": 8, "RECORD_WIDTH": 8, "MAX_TOKENS": 8, "SEQUENCES": 1, "TAIL_STEPS": 8,
+            "NORM_EPS": 1e-6, "ROUND_NORMALIZED": True, "BF16_WEIGHT": True,
+            "SILU_GATE": False, "WEIGHT_PER_HEAD": False, "STATE_ALIGNMENT": 4,
+            "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "state_stride": 1,
+            "slot_stride": 1, "gate_stride": 1, "IN_PLACE": in_place, "PRECOMPUTED": precomputed,
+        })
+        assert gated == stores
 
 
 @pytest.mark.parametrize("width", [13, 16])
@@ -362,3 +377,122 @@ def test_reused_graph_width_transitions_preserve_recurrent_history():
             assert torch.isnan(records.decay[..., length:]).all()
     for _, graph, *_ in variants.values():
         graph.reset()
+
+
+@pytest.mark.parametrize(("lengths", "accepted"), [
+    ((4,), (3,)), ((6, 6, 0, 6), (1, 6, 0, 2)), ((5, 2), (5, 1)), ((8,), (8,)), ((1,), (1,)),
+])
+@pytest.mark.parametrize("packed_inputs", [False, True])
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+def test_fused_gated_verification_matches_unfused_and_reference(
+    lengths, accepted, packed_inputs, activation, weight_dtype,
+):
+    from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+    from hyperflare_recipes.components.gdn_recovery import (
+        GDNLayerRecords,
+        PreparedGDNCommit,
+        PreparedRecoveredRecurrence,
+    )
+
+    case = _case(lengths, packed_inputs)
+    initial, metadata, model_slots = case["initial"], case["metadata"], case["model_slots"]
+    slots, tokens = case["slots"], case["tokens"]
+    weight = case["weight"].to(weight_dtype)
+    in_place = lengths == (1,)
+
+    # Unfused baseline: _verify + PreparedGatedRMSNorm.
+    backing_ref, state_ref = _backing(initial)
+    records_ref = None if in_place else GDNLayerRecords.allocate(
+        (3,), slots, torch.device("cuda"), key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+    )
+    recurrence_ref = torch.full((tokens, VALUE_HEADS * 128), float("nan"), device="cuda").bfloat16()
+    gated_ref = torch.full_like(recurrence_ref, float("nan"))
+    PreparedRecoveredRecurrence(
+        mixed_qkv=case["mixed"], a=case["a"], b=case["b"], A_log=case["a_log"],
+        dt_bias=case["dt_bias"], state=state_ref, metadata=metadata, output=recurrence_ref,
+        records=None if in_place else records_ref[3], key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+    )()
+    PreparedGatedRMSNorm(
+        recurrence_ref.view(tokens, VALUE_HEADS, 128), case["z"], weight,
+        gated_ref.view(tokens, VALUE_HEADS, 128), metadata.num_tokens,
+        eps=1e-6, round_normalized=True, activation=activation,
+    )()
+
+    # Fused path: _verify_gated directly into gated output.
+    backing_fused, state_fused = _backing(initial)
+    records_fused = None if in_place else GDNLayerRecords.allocate(
+        (3,), slots, torch.device("cuda"), key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+    )
+    gated_fused = torch.full((tokens, VALUE_HEADS * 128), float("nan"), device="cuda").bfloat16()
+    PreparedRecoveredRecurrence(
+        mixed_qkv=case["mixed"], a=case["a"], b=case["b"], A_log=case["a_log"],
+        dt_bias=case["dt_bias"], state=state_fused, metadata=metadata, output=gated_fused,
+        records=None if in_place else records_fused[3], key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+        z=case["z"], norm_weight=weight, norm_eps=1e-6, norm_activation=activation, round_normalized=True,
+    )()
+
+    # Fused gated output matches unfused _verify + PreparedGatedRMSNorm closely (exact BF16 rounding).
+    torch.testing.assert_close(gated_fused, gated_ref, rtol=2**-6, atol=2e-2)
+    assert (gated_fused == gated_ref).float().mean() > 0.99
+
+    if in_place:
+        torch.testing.assert_close(state_fused, state_ref, rtol=1e-5, atol=1e-6)
+    else:
+        assert torch.equal(state_fused, initial)
+        counts = torch.tensor(accepted, dtype=torch.int32, device="cuda")
+        PreparedGDNCommit(
+            backing_ref, {3: state_ref}, records_ref, metadata, counts,
+            key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+        )()
+        PreparedGDNCommit(
+            backing_fused, {3: state_fused}, records_fused, metadata, counts,
+            key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+        )()
+        torch.testing.assert_close(state_fused, state_ref, rtol=1e-5, atol=1e-6)
+
+    if activation == "sigmoid" and weight_dtype == torch.bfloat16:
+        torch.testing.assert_close(gated_fused.view_as(case["expected"]), case["expected"], rtol=2**-6, atol=2e-2)
+        for row, (length, count) in enumerate(zip(lengths, accepted)):
+            slot = int(model_slots[row])
+            if not length:
+                continue
+            committed = case["reference_state"][slot + count - 1]
+            torch.testing.assert_close(state_fused[slot], committed, rtol=1e-5, atol=1e-6)
+
+
+def test_fused_gated_verification_zeros_inactive_tail_and_empty_rounds():
+    from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedRecoveredRecurrence
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    base = _case((8,), packed_inputs=True)
+    device = torch.device("cuda")
+    _, state = _backing(base["initial"])
+    mixed = torch.randn((16, 10240), device=device, dtype=torch.bfloat16) * 0.5
+    projected = torch.randn((16, 16480), device=device, dtype=torch.bfloat16)
+    a, b = projected[:, 16432:], projected[:, 16384:16432]
+    z = projected[:, 10240:16384]
+    records = GDNLayerRecords.allocate((3,), 2, device, key_heads=KEY_HEADS, value_heads=VALUE_HEADS, width=8)
+    metadata = DeltaMetadata.allocate(2, device, verification_columns=8)
+    output = torch.empty((16, VALUE_HEADS * 128), device=device, dtype=torch.bfloat16)
+    verify = PreparedRecoveredRecurrence(
+        mixed_qkv=mixed, a=a, b=b, A_log=base["a_log"], dt_bias=base["dt_bias"],
+        state=state, metadata=metadata, output=output, records=records[3],
+        key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+        z=z, norm_weight=base["weight"], norm_eps=1e-6, norm_activation="sigmoid", round_normalized=True,
+    )
+    for num_seqs, starts, live in (
+        (0, [0, 0, 0], 0),
+        (1, [0, 3, 3], 3),
+        (2, [0, 5, 9], 9),
+        (2, [0, 8, 16], 16),
+    ):
+        metadata.num_seqs.fill_(num_seqs)
+        metadata.num_tokens.fill_(live)
+        metadata.query_start_loc.copy_(torch.tensor(starts, dtype=torch.int32, device=device))
+        metadata.state_indices[:, 0].copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        output.fill_(float("nan"))
+        verify()
+        torch.cuda.synchronize()
+        assert torch.isfinite(output[:live]).all()
+        assert torch.equal(output[live:], torch.zeros_like(output[live:]))

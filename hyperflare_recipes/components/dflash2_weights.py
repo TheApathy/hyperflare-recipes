@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, quantize_bf16_linear_as_mxfp8
+from hyperflare_recipes.components.weights import (
+    DirectWeightLoader,
+    MLPWeights,
+    quantize_bf16_linear_as_mxfp8,
+    quantize_bf16_linear_as_nvfp4,
+)
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_cat
 from ignition.preparation.rebuild_manifest import weight_container
@@ -46,7 +51,11 @@ class DraftWeights:
     selector: dict
 
     @classmethod
-    def load(cls, snapshot, config, device, shard, *, progress=None, online_mxfp8=False):
+    def load(cls, snapshot, config, device, shard, *, progress=None, online_mxfp8=False, body_quantization=None):
+        if body_quantization not in (None, "mxfp8", "nvfp4"):
+            raise ValueError("DFlash2 body quantization must be None, mxfp8, or nvfp4")
+        fmt = body_quantization if body_quantization is not None else ("mxfp8" if online_mxfp8 else None)
+        convert = fmt is not None
         config.validate_shard(shard)
         manifest = inspect_indexed_checkpoint(snapshot)
         validate_metadata(manifest, config)
@@ -58,23 +67,27 @@ class DraftWeights:
         layers, context_parts = [], []
 
         def pack(weight):
-            return quantize_bf16_linear_as_mxfp8(weight) if online_mxfp8 else weight
+            if fmt == "mxfp8":
+                return quantize_bf16_linear_as_mxfp8(weight)
+            if fmt == "nvfp4":
+                return quantize_bf16_linear_as_nvfp4(weight)
+            return weight
 
         with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
             def matrix(prefix, rows=None, columns=None, *, temporary=None):
                 return loader.load_tensor(prefix + ".weight", extent=(
                     slice(*(rows or (None, None))), slice(*(columns or (None, None)))),
-                    temporary=online_mxfp8 if temporary is None else temporary)
+                    temporary=convert if temporary is None else temporary)
 
             projection = pack(matrix("fc", rows=shard.partition(c["hidden_size"], alignment=64)))
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
             for i in range(config.layers):
                 p = f"layers.{i}"
-                concatenate = torch.cat if online_mxfp8 else persistent_cat
+                concatenate = torch.cat if convert else persistent_cat
                 qkv = concatenate([matrix(p + ".self_attn." + n + "_proj", rows=r, temporary=True)
                     for n, r in zip(("q", "k", "v"), (q_range, kv_range, kv_range), strict=True)])
                 context_kv = qkv[q_range[1] - q_range[0]:]
-                context_parts.append(context_kv.clone() if online_mxfp8 else context_kv)
+                context_parts.append(context_kv.clone() if convert else context_kv)
                 del context_kv
                 qkv = pack(qkv)
                 output = pack(matrix(p + ".self_attn.o_proj", columns=q_range))
@@ -90,7 +103,7 @@ class DraftWeights:
                                                 conv("attention_conv"), conv("mlp_conv")))
             values = loader.load_tensors(("candidate_selector.hidden_projection.weight",
                 "candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"))
-        context = pack((torch.cat if online_mxfp8 else persistent_cat)(context_parts))
+        context = pack((torch.cat if convert else persistent_cat)(context_parts))
         return cls(projection, hidden_norm, context, norm, tuple(layers),
                    dict(zip(("projection", "predecessor", "successor"), values, strict=True)))
 

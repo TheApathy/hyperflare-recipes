@@ -560,6 +560,90 @@ def record_final_fp4_expert_provenance_all():
     provenance.flush_finalizers()
 
 
+_NVFP4_E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+_NVFP4_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _encode_nvfp4_candidate(block, scale_fp8, gain_val, bounds, lut):
+    """Quantize 16-element weight blocks under one E4M3 scale candidate and return codes and L1 error."""
+    import torch
+
+    effective = scale_fp8.float() * gain_val
+    inverse = torch.where(effective > 0, 1.0 / effective, torch.zeros_like(effective))
+    scaled = block * inverse.unsqueeze(-1)
+    abs_scaled = scaled.abs()
+    mag_code = torch.bucketize(abs_scaled, bounds)
+    # Match IEEE round-to-nearest-even at exact midpoints between odd and even E2M1 codes.
+    mag_code = mag_code + ((abs_scaled == 0.75) | (abs_scaled == 1.75) | (abs_scaled == 3.5)).to(mag_code.dtype)
+    reconstructed = torch.where(scaled < 0, -lut[mag_code], lut[mag_code]) * effective.unsqueeze(-1)
+    error = (reconstructed - block).abs().sum(dim=-1)
+    codes = (mag_code | ((scaled < 0).long() << 3)).to(torch.uint8)
+    return codes, error
+
+
+def _quantize_bf16_to_nvfp4_tensors(weight, *, rows_per_chunk=2048, allocate=persistent_empty):
+    """Quantize a BF16 linear matrix to packed NVFP4 nibbles, E4M3 block scales, and FP32 multiplier.
+
+    Each 16-value input block selects the lower-L1-error candidate between 6.0-scaled and
+    4.0-scaled E4M3 block scales, matching the four-or-six scheme in `four_six_quantization.py`.
+    Input columns are zero-padded to a 128-element multiple for b12x NVFP4 storage.
+    """
+    import torch
+
+    if (weight.ndim != 2 or weight.dtype != torch.bfloat16
+            or min(weight.shape) <= 0 or weight.shape[1] % 16):
+        raise ValueError("NVFP4 conversion requires a BF16 matrix with 16-aligned input width")
+    if type(rows_per_chunk) is not int or rows_per_chunk < 1:
+        raise ValueError("NVFP4 conversion requires a positive chunk size")
+    if not bool(torch.isfinite(weight).all()):
+        raise ValueError("NVFP4 conversion requires finite BF16 weights")
+    rows, columns = weight.shape
+    padded = (columns + 127) // 128 * 128
+    global_scale = (6.0 * 448.0) / weight.abs().amax().float().clamp_min(1e-8)
+    gain_val = 1.0 / global_scale
+    values = allocate((rows, padded // 2), dtype=torch.uint8, device=weight.device)
+    if padded > columns:
+        values[:, columns // 2:].zero_()
+    scales = torch.zeros((rows, padded // 16), dtype=torch.float8_e4m3fn, device=weight.device)
+    bounds = torch.tensor(_NVFP4_E2M1_BOUNDS, dtype=torch.float32, device=weight.device)
+    lut = torch.tensor(_NVFP4_E2M1_VALUES, dtype=torch.float32, device=weight.device)
+    groups = columns // 16
+    for start in range(0, rows, rows_per_chunk):
+        end = min(start + rows_per_chunk, rows)
+        block = weight[start:end].float().reshape(-1, groups, 16)
+        block_max = block.abs().amax(dim=-1)
+        scale6 = (block_max * (global_scale * (1.0 / 6.0))).clamp(max=448.0).to(torch.float8_e4m3fn)
+        scale4 = (block_max * (global_scale * 0.25)).clamp(max=448.0).to(torch.float8_e4m3fn)
+        codes6, error6 = _encode_nvfp4_candidate(block, scale6, gain_val, bounds, lut)
+        codes4, error4 = _encode_nvfp4_candidate(block, scale4, gain_val, bounds, lut)
+        choose4 = error4 < error6
+        scale = torch.where(choose4, scale4, scale6)
+        codes = torch.where(choose4.unsqueeze(-1), codes4, codes6).reshape(-1, columns)
+        values[start:end, :columns // 2] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        scales[start:end, :groups] = scale
+    gain = allocate((1,), dtype=torch.float32, device=weight.device)
+    gain.copy_(gain_val.reshape(1))
+    return values, scales, gain, columns
+
+
+def quantize_bf16_linear_as_nvfp4(weight, *, rows_per_chunk=2048):
+    """Convert a BF16 projection to b12x weight-only NVFP4 storage during loading."""
+    import torch
+    from b12x._lib.intrinsics.reference import swizzle_block_scale
+    from b12x.gemm.blockscaled import pack_weight
+
+    if not weight.is_cuda:
+        raise ValueError("NVFP4 conversion requires a BF16 CUDA matrix with 16-aligned input width")
+    values, scales, gain, columns = _quantize_bf16_to_nvfp4_tensors(
+        weight, rows_per_chunk=rows_per_chunk, allocate=persistent_empty,
+    )
+    packed = pack_weight(
+        values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
+        global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty,
+    )
+    return replace(packed, in_features=columns)
+
+
 def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
     """Convert a BF16 projection to b12x MXFP8 storage during loading."""
     import torch

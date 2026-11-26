@@ -25,6 +25,15 @@ from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 PAGE_TOKENS = 128
 
 
+def _draft_activation_mode(weight):
+    """Use W4A16 for weight-only NVFP4 draft projections even with native target activations."""
+    from b12x.gemm.blockscaled._a16 import NVFP4LinearWeight
+
+    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
+        return "a16"
+    return "auto"
+
+
 def _norm(weight, eps):
     with torch.device("meta"):
         module = Qwen3RMSNorm(weight.numel(), eps=eps)
@@ -122,7 +131,8 @@ class PreparedContext:
             (tokens, hidden // weights.shard.world_size), torch.bfloat16, auxiliary.device)
         projected = declaration_tensor(examples, "dflash.context.projected", (tokens, hidden), torch.bfloat16, auxiliary.device)
         self.project = prepare_projection(auxiliary, weights.draft.projection, local,
-            session=session, name=name + ".project", workspace=workspace).functional(session=session)
+            session=session, name=name + ".project", workspace=workspace,
+            activation_mode=_draft_activation_mode(weights.draft.projection)).functional(session=session)
         self.gather = PreparedChunkedAllGather(local, projected, runtime=runtime,
             coordinator=coordinator, session=session, name=name + ".gather")
         self.gather.functional(session=session)
@@ -130,7 +140,8 @@ class PreparedContext:
         kv_shape = (tokens, c.layers * kv_heads * (a.key_dim + a.value_dim))
         kv = declaration_tensor(examples, "dflash.context.kv", kv_shape, torch.bfloat16, auxiliary.device)
         self.project_kv = prepare_projection(projected, weights.draft.context_kv, kv,
-            session=session, name=name + ".kv", workspace=workspace).functional(session=session)
+            session=session, name=name + ".kv", workspace=workspace,
+            activation_mode=_draft_activation_mode(weights.draft.context_kv)).functional(session=session)
         self.layers = []
         for index, layer in enumerate(weights.draft.layers):
             norm = _norm(layer.key_norm, c.text["rms_norm_eps"])
@@ -265,7 +276,8 @@ class DraftAttention:
         a, self.window = config.attention, config.attention.window
         self.block_size = scratch.block_size
         self.qkv = prepare_projection(source, weights.qkv, scratch.qkv,
-            session=session, name=name + ".qkv", workspace=workspace).functional(session=session)
+            session=session, name=name + ".qkv", workspace=workspace,
+            activation_mode=_draft_activation_mode(weights.qkv)).functional(session=session)
         self.q_norm = _norm(weights.query_norm, config.text["rms_norm_eps"])
         self.k_norm = _norm(weights.key_norm, config.text["rms_norm_eps"])
         self.inverse = _inverse(a, source.device)
@@ -287,7 +299,8 @@ class DraftAttention:
             caller_owned_placeholders=True).functional(session=session,
                 k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None)
         self.output = prepare_projection(scratch.attended.flatten(1), weights.output, scratch.partial,
-            session=session, name=name + ".output", workspace=workspace).functional(session=session)
+            session=session, name=name + ".output", workspace=workspace,
+            activation_mode=_draft_activation_mode(weights.output)).functional(session=session)
         self.reduce = PreparedAllReduce(scratch.partial, scratch.output, runtime=runtime, coordinator=coordinator,
             session=session, name=name + ".reduce").functional(session=session)
         self.hidden_size = config.text["hidden_size"]
@@ -351,7 +364,8 @@ class PreparedDraft:
                 runtime=runtime, coordinator=coordinator, session=session, name=prefix + ".attention",
                 workspace=workspace)
             mlp = PreparedMLP(mlp_source, layer.mlp, s.mlp.gate_up, s.mlp.intermediate, s.mlp.output,
-                session=session, name=prefix + ".mlp", workspace=workspace).functional(session=session)
+                session=session, name=prefix + ".mlp", workspace=workspace,
+                activation_mode=_draft_activation_mode(layer.mlp.gate_up)).functional(session=session)
             reduction = PreparedAllReduce(s.mlp.output, s.output, runtime=runtime, coordinator=coordinator,
                 session=session, name=prefix + ".mlp.reduce").functional(session=session)
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,
