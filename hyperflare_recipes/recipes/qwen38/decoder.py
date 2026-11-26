@@ -330,6 +330,29 @@ def _split_prefill_metadata(gdn, qsa, half: int):
     return gdn_a, gdn_b, qsa_a, qsa_b
 
 
+def gdn_records_for_rows(records, rows: int):
+    """Return a contiguous GDNLayerRecords view sized for one graph's batch rows."""
+    from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
+
+    if not isinstance(records, GDNLayerRecords):
+        raise TypeError("GDN record sizing requires GDNLayerRecords")
+    if type(rows) is not int or not 1 <= rows <= records.delta.shape[1]:
+        raise ValueError(f"GDN record rows {rows} must be in [1, {records.delta.shape[1]}]")
+    if rows == records.delta.shape[1]:
+        return records
+    layers, _, value_heads, width, dim = records.delta.shape
+    key_heads = records.keys.shape[2]
+    return GDNLayerRecords(
+        records.layers,
+        records.delta.reshape(-1)[:layers * rows * value_heads * width * dim].view(
+            layers, rows, value_heads, width, dim),
+        records.keys.reshape(-1)[:layers * rows * key_heads * width * dim].view(
+            layers, rows, key_heads, width, dim),
+        records.decay.reshape(-1)[:layers * rows * value_heads * width].view(
+            layers, rows, value_heads, width),
+    )
+
+
 class PreparedDecoder:
     """Capture the canonical 48-layer residual composition with prepared operators.
 
@@ -367,6 +390,15 @@ class PreparedDecoder:
         if verification and scratch.sample_hidden.shape == scratch.hidden.shape:
             scratch = replace(scratch, sample_hidden=scratch.hidden)
         self.weights, self.scratch, self.state = weights, scratch, state
+        if gdn_records is not None:
+            from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
+
+            if isinstance(gdn_records, GDNLayerRecords):
+                if gdn_records.delta.shape[1] < state.rows:
+                    raise ValueError("GDN correction records must cover every request row in the graph")
+                if not (gdn_records.delta.is_contiguous() and gdn_records.keys.is_contiguous()
+                        and gdn_records.decay.is_contiguous()):
+                    raise ValueError("GDN correction records must be contiguous")
         self.record_layout = None if gdn_records is None else (
             gdn_records.layers, gdn_records.delta.shape[1], gdn_records.keys.shape[2],
             gdn_records.delta.shape[2], gdn_records.delta.shape[3])

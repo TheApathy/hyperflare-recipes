@@ -248,14 +248,20 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
-                         if config.mtp else [])
+        draft_manifest = inspect_indexed_checkpoint(config.draft_snapshot) if config.mtp else None
+        draft_headers = [s.header_sha256 for s in draft_manifest.shards] if draft_manifest is not None else []
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
         draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
         draft_head_quantization=config.draft_head_quantization,
         vision=config.image_concurrency > 0)
+    if torch.cuda.get_device_properties(device).is_integrated:
+        from ignition.preparation.host_memory import release_page_cache
+
+        release_page_cache(manifest.shard_paths)
+        if draft_manifest is not None:
+            release_page_cache(draft_manifest.shard_paths)
     release_unused()
     study_widths = (() if config.benchmark_selection is None
                     else config.benchmark_selection.selected_study_widths)

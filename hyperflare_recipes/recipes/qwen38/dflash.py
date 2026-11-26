@@ -15,7 +15,7 @@ from hyperflare_recipes.components.recurrent import DeltaMetadata
 from hyperflare_recipes.components.token_state import PreparedTokenState
 
 from .attention import QSAMetadata
-from .decoder import PreparedDecoder
+from .decoder import PreparedDecoder, gdn_records_for_rows
 from .ple import PLEMetadata
 
 
@@ -144,6 +144,7 @@ class PreparedTarget:
         self.session = session
         self.state = PreparedTargetState(owner, metadata)
         wide = metadata.max_query_tokens > 1
+        records = gdn_records_for_rows(owner.records, self.state.rows) if wide else None
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (getattr(owner, "qsa_gather_runtime", None) is not None
@@ -155,7 +156,7 @@ class PreparedTarget:
             owner.cache, owner.rotary, owner.table, workspace,
             owner.completion, owner.frame, owner.sequence, session=session, name=name,
             max_cache_pages=owner.max_cache_pages, verification=True,
-            gdn_records=owner.records if wide else None, gdn_in_place=not wide,
+            gdn_records=records, gdn_in_place=not wide,
             **qsa_shard, **collectives)
         self.forward.capture_context(metadata, owner.weights.config.draft)
         self.auxiliary = self.forward.auxiliary
@@ -164,10 +165,10 @@ class PreparedTarget:
         self.commit_counts = torch.zeros_like(metadata.lengths)
         self.replay = None
         if wide:
-            heads = owner.records.delta.shape[2]
+            heads = records.delta.shape[2]
             self.replay = PreparedGDNCommit(owner.pool.backing,
                 {layer: state.recurrent for layer, state in owner.pool.gdn.items()},
-                owner.records, self.state.gdn, self.commit_counts,
+                records, self.state.gdn, self.commit_counts,
                 key_heads=heads // 3, value_heads=heads)
         owner.decoders.append(self.forward)
 

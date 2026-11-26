@@ -5,6 +5,7 @@
 
 from hyperflare_recipes.components.dflash2_preparation import DFlash2Preparation
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
+from hyperflare_recipes.recipes.qwen38.decoder import gdn_records_for_rows
 
 from .config import PAGE_TOKENS
 from .decoder import PreparedDecoder
@@ -18,7 +19,9 @@ class SpeculativePreparation(DFlash2Preparation):
             if kind == "linear_attention"), requests.capacity, pool.backing.device, key_heads=16, value_heads=48, width=width)
 
         def decoder(weights, tables, scratch, metadata, pool, *, runtime, **kwargs):
-            return PreparedDecoder(weights, scratch, metadata, pool, records=self.records, **kwargs)
+            records = (gdn_records_for_rows(self.records, metadata.starts.numel())
+                       if kwargs.get("mode") == "verify" else None)
+            return PreparedDecoder(weights, scratch, metadata, pool, records=records, **kwargs)
 
         super().__init__(weights, pool, requests, inputs, scratch, decoder=decoder,
             embedding=weights.tree.embed_tokens.weight,

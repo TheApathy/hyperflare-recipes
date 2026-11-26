@@ -11,7 +11,7 @@ import torch
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from ignition.components.state import gather_rows
 
-from .decoder import PreparedDecoder
+from .decoder import PreparedDecoder, gdn_records_for_rows
 from .draft_state import DRAFT_RAW_FIELDS, DraftMetadata
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
 from .mtp import MTPScratch, PreparedMTP
@@ -193,11 +193,13 @@ class PreparedSpeculativeRound:
                 and owner.context % (64 * owner.weights.shard.world_size) == 0)
             else {}
         )
+        self.gdn_records = (gdn_records_for_rows(owner.gdn_records, batch)
+                            if owner.gdn_records is not None and width > 1 else None)
         self.decoder = decoder_factory(owner.weights, scratch, self.state, owner.cache, owner.rotary,
             owner.table, owner.workspaces, owner.completion, owner.frame, owner.sequence,
             session=owner.session, name=f"{name}.target", max_cache_pages=owner.max_cache_pages,
             residual_output=self.target_residual, verification=True,
-            gdn_records=owner.gdn_records if width > 1 else None,
+            gdn_records=self.gdn_records,
             gdn_in_place=width == 1 and owner.gdn_records is not None, **qsa_shard, **owner.collectives)
         owner.decoders.append(getattr(self.decoder, "forward", self.decoder))
         self.draft_metadata = owner.draft_metadata(batch, batch)
@@ -254,10 +256,10 @@ class PreparedSpeculativeRound:
         self.state.prepare_commit(commit.emitted_count, commit.consumed_before,
                                   self.target_residual, self.decoder.scratch.sample_hidden)
         model_commit = tuple(self.state._commit)
-        if o.gdn_records is not None and w > 1:
-            heads = o.gdn_records.delta.shape[2]
+        if self.gdn_records is not None and w > 1:
+            heads = self.gdn_records.delta.shape[2]
             model_commit += (PreparedGDNCommit(o.pool.backing,
-                {layer: state.recurrent for layer, state in o.pool.gdn.items()}, o.gdn_records, self.state.gdn,
+                {layer: state.recurrent for layer, state in o.pool.gdn.items()}, self.gdn_records, self.state.gdn,
                 commit.emitted_count, key_heads=heads // 3, value_heads=heads),)
         self.operations = (target, proposals, verify, commit, model_commit)
 
@@ -290,6 +292,7 @@ class PreparedSpeculativeRound:
         self.drafts = self.draft_valid = self.offered = self.copy_mask = self.raw_backup = None
         self.rows = self.columns = self.seed = self.offset = self.base_offset = self.sampled = None
         self.target_residual = None
+        self.gdn_records = None
         if dynamic_inputs:
             self.token_limits = None
         return self
