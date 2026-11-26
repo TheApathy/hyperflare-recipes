@@ -44,6 +44,8 @@ class DraftProposalState:
     # Each row's rotary offset from its token index, for a pool that declares the region.
     rotary_offsets: torch.Tensor | None = None
     tile_masses: torch.Tensor | None = None
+    support_ids: torch.Tensor | None = None
+    support_probabilities: torch.Tensor | None = None
 
 
 class PreparedParallelDraftRound:
@@ -166,7 +168,15 @@ class PreparedParallelDraftRound:
         self.target_mass_shape = (b, w, (local_vocab + 255) // 256)
         self.logits = (torch.zeros((b, 1, local_vocab), dtype=torch.float32, device=device)
                        if generate_proposals and not self.vocabulary_parallel else None)
-        self.probabilities = torch.zeros(self.probability_shape, dtype=torch.float32, device=device)
+        skip_dense_draft_probs = (
+            generate_proposals
+            and not proposal_only
+            and not self.vocabulary_parallel
+            and self.markov is None
+            and getattr(o, "block_proposal_broadcast", False)
+        )
+        self.probabilities = (None if skip_dense_draft_probs
+                              else torch.zeros(self.probability_shape, dtype=torch.float32, device=device))
         self.draft_tile_masses = (torch.zeros(self.draft_mass_shape, dtype=torch.float32, device=device)
                                   if self.vocabulary_parallel else None)
         self.valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
@@ -176,6 +186,7 @@ class PreparedParallelDraftRound:
         self.operations = None
         self.proposal_block = None
         self.full_proposal = None
+        self.sparse_draft_verification = False
 
     def prepare(self):
         if self.operations is not None:
@@ -185,11 +196,6 @@ class PreparedParallelDraftRound:
             self._prepare_vocabulary_parallel()
             return
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
-        target = None if self.proposal_only else PreparedSpeculativeDistributions(
-            self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
-            token_limits=o.inputs.query_lengths[:b],
-            workspace=None
-        )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
 
@@ -211,6 +217,20 @@ class PreparedParallelDraftRound:
                 workspace=None,
             )
             for i in range(w - 1 if self.generate_proposals and not fuse_markov else 0)
+        )
+        sparse_verify = (
+            self.generate_proposals
+            and not self.proposal_only
+            and not fuse_markov
+            and getattr(o, "block_proposal_broadcast", False)
+            and (bool(proposals) or w == 1)
+        )
+        self.sparse_draft_verification = sparse_verify
+        target = None if self.proposal_only else PreparedSpeculativeDistributions(
+            self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
+            token_limits=o.inputs.query_lengths[:b],
+            workspace=None,
+            skip_zero_min_p_renorm=sparse_verify,
         )
         if target is not None:
             target.prepare()
@@ -273,7 +293,7 @@ class PreparedParallelDraftRound:
             if runtime is None:
                 runtime = o.collectives["vocabulary_runtime"]
             self.proposal_block = PreparedDraftBlockBroadcast(
-                proposals, self.drafts, self.probabilities, self.valid, self.sampled,
+                proposals, self.drafts, None if sparse_verify else self.probabilities, self.valid, self.sampled,
                 runtime=runtime, session=o.session, coordinator=o.collectives["coordinator"],
                 name=self.name + ".proposal_block")
             broadcast_proposals = ()
@@ -284,18 +304,38 @@ class PreparedParallelDraftRound:
             self.operations = None, proposals, None, None
             self._release_examples()
             return
-        verify = PreparedStochasticVerification(
-            self.probabilities,
-            self.drafts,
-            target.probabilities,
-            *args,
-            rng=o.rng,
-            draft_valid=self.valid,
-            target_valid=target.valid,
-            token_limits=o.inputs.query_lengths[:b],
-            workspace=None,
-            dummy=self.verification_dummy,
-        )
+        if sparse_verify:
+            support_k = DRAFT_CANDIDATES if w > 1 else 1
+            device = o.requests.histogram.device
+            support_ids_ex = torch.zeros((b, w - 1, support_k), dtype=torch.int64, device=device)
+            support_probs_ex = torch.ones((b, w - 1, support_k), dtype=torch.float32, device=device)
+            verify = PreparedStochasticVerification(
+                None,
+                self.drafts,
+                target.probabilities,
+                *args,
+                rng=o.rng,
+                draft_valid=self.valid,
+                target_valid=target.valid,
+                token_limits=o.inputs.query_lengths[:b],
+                workspace=None,
+                draft_support_ids=support_ids_ex,
+                draft_support_probs=support_probs_ex,
+                validate_target_probs=False,
+            )
+        else:
+            verify = PreparedStochasticVerification(
+                self.probabilities,
+                self.drafts,
+                target.probabilities,
+                *args,
+                rng=o.rng,
+                draft_valid=self.valid,
+                target_valid=target.valid,
+                token_limits=o.inputs.query_lengths[:b],
+                workspace=None,
+                dummy=self.verification_dummy,
+            )
         verify.prepare()
         prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
             name=self.name, result_runtime=getattr(o, "result_runtime", None))
@@ -399,6 +439,10 @@ class PreparedParallelDraftRound:
         self._release_examples()
 
     def _round(self):
+        if getattr(self, "sparse_draft_verification", False):
+            proposal = self.propose(probabilities=None)
+            result = self.verify(probabilities=None, proposal=proposal)
+            return proposal, result
         probabilities = torch.empty(self.probability_shape, dtype=torch.float32,
                                     device=self.owner.requests.histogram.device)
         proposal = self.propose(probabilities=probabilities)
@@ -424,7 +468,7 @@ class PreparedParallelDraftRound:
             values[f"commit.{field}"] = getattr(committed, field)
         return values
 
-    def propose(self, advance_rng=True, allowed=None, *, probabilities):
+    def propose(self, advance_rng=True, allowed=None, *, probabilities=None):
         if not self.generate_proposals:
             raise RuntimeError("verification-only preparation cannot generate proposals")
         o, b, w = self.owner, self.batch, self.width
@@ -449,6 +493,7 @@ class PreparedParallelDraftRound:
         seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
         sampled = torch.zeros(b, dtype=torch.int64, device=device)
         draft_metadata = features = None
+        support_ids = support_probabilities = None
         draft_tile_masses = (torch.empty(self.draft_mass_shape, dtype=torch.float32, device=device)
                              if self.vocabulary_parallel else None)
         if self.draft is not None:
@@ -541,10 +586,15 @@ class PreparedParallelDraftRound:
                 if self.full_proposal is not None:
                     drafts, valid, sampled = self.proposal_block.finish(drafts, valid, active, limits)
                 else:
-                    self.proposal_block.finish(block_state, drafts, probabilities, valid, sampled, active, limits)
+                    support = self.proposal_block.finish(block_state, drafts, probabilities, valid, sampled, active, limits)
+                    if support is not None:
+                        support_ids, support_probabilities = support
+        elif getattr(self, "sparse_draft_verification", False):
+            support_ids = torch.empty((b, w - 1, 1), dtype=torch.int64, device=device)
+            support_probabilities = torch.empty((b, w - 1, 1), dtype=torch.float32, device=device)
         candidates[:, 1:].copy_(drafts)
         proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-            offsets, draft_tile_masses)
+            offsets, draft_tile_masses, support_ids, support_probabilities)
         if advance_rng and self.draft is not None:
             self.commit_draft_rng(proposal=proposal)
         return proposal
@@ -559,7 +609,7 @@ class PreparedParallelDraftRound:
         o.offset.copy_(torch.where(matches.any(1), base + 4 * drafts, o.offset))
         o.generation.copy_(torch.where(matches.any(1), o.requests.generation, o.generation))
 
-    def verify(self, proposal_valid=None, *, probabilities, proposal):
+    def verify(self, proposal_valid=None, *, probabilities=None, proposal):
         o, b, w = self.owner, self.batch, self.width
         target, _, verify, commit = self.operations
         slots = o.inputs.row_slot_ids[:b].long()
@@ -592,8 +642,21 @@ class PreparedParallelDraftRound:
             verify_scratch = {name: torch.empty(shape, dtype=dtype, device=logits.device)
                               for name, (shape, dtype) in verify.layout.items()}
             target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts)
-            acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
-                target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid)
+            if getattr(verify, "sparse", False):
+                acceptance = verify.run(
+                    verify_scratch,
+                    None,
+                    target_scratch["probabilities"],
+                    target_scratch["valid"],
+                    disjoint=True,
+                    drafts=proposal.drafts,
+                    draft_valid=proposal.valid,
+                    draft_support_ids=proposal.support_ids,
+                    draft_support_probs=proposal.support_probabilities,
+                )
+            else:
+                acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
+                    target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid)
         if proposal_valid is not None:
             acceptance.valid.logical_and_(proposal_valid)
         committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates)

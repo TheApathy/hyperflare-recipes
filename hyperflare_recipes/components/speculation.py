@@ -42,6 +42,9 @@ DRAFT_RNG_DOMAIN = 0x4D54505F44524146
 # them over many programs instead of one serial program per row.
 VOCABULARY_SLICES = 128
 _SCORE_BLOCK = 4096
+_SPARSE_BLOCK = 4096
+_TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
+_MAX_SPARSE_SUPPORT = 64
 
 
 @triton.jit
@@ -162,6 +165,334 @@ def _mask_invalid_scores(Scores, Valid, V: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(Scores + pid0.to(tl.int64) * V + token, val, mask=inside)
 
 
+@triton.jit
+def _curand_philox_uniform(seed, offset, draw_idx):
+    # Exact match to cuRAND Philox4_32_10 (subsequence 0) and curand_uniform.
+    total = offset.to(tl.uint64) + draw_idx.to(tl.uint64)
+    block = total >> 2
+    lane = (total & 3).to(tl.int32)
+    r0, r1, r2, r3 = tl.philox(
+        seed,
+        (block & 0xFFFFFFFF).to(tl.uint32),
+        (block >> 32).to(tl.uint32),
+        tl.full((), 0, tl.uint32),
+        tl.full((), 0, tl.uint32),
+    )
+    bits = tl.where(lane == 0, r0, tl.where(lane == 1, r1, tl.where(lane == 2, r2, r3)))
+    return bits.to(tl.uint32).to(tl.float32) * 2.3283064365386963e-10 + 1.1641532182693481e-10
+
+
+@triton.jit
+def _validate_target_probs_kernel(
+    TargetProbs, TargetValid, TokenLimits, TargetBlockMass,
+    WIDTH: tl.constexpr, V: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
+    HAS_TOKEN_LIMITS: tl.constexpr,
+):
+    pid0 = tl.program_id(0)
+    block = tl.program_id(1)
+    row = pid0 // WIDTH
+    col = pid0 % WIDTH
+    if HAS_TOKEN_LIMITS:
+        if col >= tl.load(TokenLimits + row):
+            tl.store(TargetBlockMass + pid0 * BLOCKS + block, 0.0)
+            return
+    if tl.load(TargetValid + pid0) == 0:
+        tl.store(TargetBlockMass + pid0 * BLOCKS + block, float("nan"))
+        return
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    val = tl.load(TargetProbs + pid0.to(tl.int64) * V + token, mask=inside, other=0.0)
+    bad = tl.sum((inside & ((val != val) | (val < 0.0) | (val == float("inf")))).to(tl.int32), 0) != 0
+    total = tl.sum(tl.where(inside, val, 0.0), 0)
+    tl.store(TargetBlockMass + pid0 * BLOCKS + block, tl.where(bad, float("nan"), total))
+
+
+@triton.jit
+def _sparse_chain_accept_kernel(
+    DraftSupportIds, DraftSupportProbs, DraftIds, TargetProbs, DraftValid, TargetValid,
+    TargetBlockMass, Slots, Generations, LiveRows, Generation, Status, Seeds,
+    RngGeneration, RngOffset, TokenLimits,
+    OutTokens, OutProposed, OutAccepted, OutOffered, OutValid, OutRngInc, OutSurvival,
+    SeedBits, Offset, IndependentAccepted, EmittedDrafts, RowPos, RowU,
+    PosSupportIds, PosSupportProbs,
+    CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr, V: tl.constexpr,
+    K: tl.constexpr, K_PAD: tl.constexpr, POS_PAD: tl.constexpr,
+    BLOCKS: tl.constexpr, BLOCK_PAD: tl.constexpr,
+    RUNNING_STATE: tl.constexpr, RESERVATION: tl.constexpr,
+    HAS_TOKEN_LIMITS: tl.constexpr, VALIDATE_TARGET: tl.constexpr,
+):
+    row = tl.program_id(0)
+    live_rows = tl.load(LiveRows)
+    selected, slot, safe = _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY, BATCH)
+    sharing = tl.full((), 0, tl.int32)
+    for other in range(BATCH):
+        other_selected, other_slot, _ = _selected_row(Slots, Generations, Generation, live_rows, other, CAPACITY, BATCH)
+        sharing += (other_selected & (other_slot == slot)).to(tl.int32)
+    live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING_STATE)
+    limit = tl.load(TokenLimits + row) if HAS_TOKEN_LIMITS else tl.full((), WIDTH, tl.int32)
+    valid = live
+    if HAS_TOKEN_LIMITS:
+        valid = valid & (limit >= 1) & (limit <= WIDTH)
+
+    b_idx = tl.arange(0, BLOCK_PAD)
+    for col in range(WIDTH):
+        t_used = (col < limit) if HAS_TOKEN_LIMITS else tl.full((), True, tl.int1)
+        t_ok = tl.load(TargetValid + row * WIDTH + col) != 0
+        if VALIDATE_TARGET:
+            bmass = tl.load(TargetBlockMass + (row * WIDTH + col) * BLOCKS + b_idx,
+                            mask=b_idx < BLOCKS, other=0.0)
+            has_nan = tl.sum(((b_idx < BLOCKS) & (bmass != bmass)).to(tl.int32), 0) != 0
+            tmass = tl.sum(bmass, 0)
+            t_ok = t_ok & (~has_nan) & (tmass == tmass) & (tl.abs(tmass - 1.0) <= 1e-4)
+        valid = valid & (t_ok | (~t_used))
+
+    pos_idx = tl.arange(0, POS_PAD)
+    p_arr = tl.full((POS_PAD,), 1.0, tl.float32)
+    q_arr = tl.full((POS_PAD,), 1.0, tl.float32)
+    id_arr = tl.full((POS_PAD,), 0, tl.int64)
+    surv_arr = tl.full((POS_PAD,), -1.0, tl.float32)
+    surv_prefix = tl.full((), 1.0, tl.float32)
+    k_idx = tl.arange(0, K_PAD)
+
+    if WIDTH > 1:
+        for col in range(WIDTH - 1):
+            d_used = (col < limit - 1) if HAS_TOKEN_LIMITS else tl.full((), True, tl.int1)
+            t_used = (col < limit) if HAS_TOKEN_LIMITS else tl.full((), True, tl.int1)
+            draft_id = tl.load(DraftIds + row * (WIDTH - 1) + col)
+            d_valid = tl.load(DraftValid + row * (WIDTH - 1) + col) != 0
+            id_ok = (draft_id >= 0) & (draft_id < V)
+            base = (row.to(tl.int64) * (WIDTH - 1) + col) * K
+            s_ids = tl.load(DraftSupportIds + base + k_idx, mask=k_idx < K, other=-1)
+            s_probs = tl.load(DraftSupportProbs + base + k_idx, mask=k_idx < K, other=0.0)
+            bad_id = (k_idx < K) & (s_ids != -1) & ((s_ids < 0) | (s_ids >= V))
+            active_slot = (k_idx < K) & (s_ids >= 0) & (s_ids < V)
+            later_dup = (s_ids[:, None] == s_ids[None, :]) & active_slot[None, :] & (k_idx[None, :] > k_idx[:, None])
+            is_last = active_slot & (tl.sum(later_dup.to(tl.int32), axis=1) == 0)
+            bad_prob = is_last & ((s_probs != s_probs) | (s_probs < 0.0) | (s_probs == float("inf")))
+            q_mass = tl.sum(tl.where(is_last, s_probs, 0.0), 0)
+            d_ok = (
+                d_valid
+                & id_ok
+                & (tl.sum(bad_id.to(tl.int32), 0) == 0)
+                & (tl.sum(bad_prob.to(tl.int32), 0) == 0)
+                & (q_mass == q_mass)
+                & (tl.abs(q_mass - 1.0) <= 1e-4)
+            )
+            valid = valid & (d_ok | (~d_used))
+            p_sparse = tl.sum(tl.where(is_last & (s_ids == draft_id), s_probs, 0.0), 0)
+            p_val = tl.where(d_used, p_sparse, 1.0)
+            safe_id = tl.where(d_used & id_ok, draft_id, tl.full((), 0, tl.int64))
+            q_val = tl.load(TargetProbs + (row.to(tl.int64) * WIDTH + col) * V + safe_id,
+                            mask=t_used, other=1.0)
+            p_arr = tl.where(pos_idx == col, p_val, p_arr)
+            q_arr = tl.where(pos_idx == col, q_val, q_arr)
+            id_arr = tl.where(pos_idx == col, safe_id, id_arr)
+            ratio = tl.where(p_val > 0.0, tl.minimum(tl.math.div_rn(q_val, p_val), 1.0),
+                             (q_val > 0.0).to(tl.float32))
+            surv_prefix = tl.where(col == 0, ratio, surv_prefix * ratio)
+            surv_arr = tl.where(pos_idx == col, surv_prefix, surv_arr)
+
+    p_arr = tl.where(valid, p_arr, 1.0)
+    q_arr = tl.where(valid, q_arr, 1.0)
+    seed = tl.load(Seeds + safe) ^ _TARGET_DOMAIN
+    offset = tl.where(tl.load(RngGeneration + safe) == tl.load(Generations + row),
+                      tl.load(RngOffset + safe), tl.full((), 0, tl.int64))
+    tl.store(SeedBits + row, seed)
+    tl.store(Offset + row, offset)
+
+    pos = tl.full((), WIDTH - 1, tl.int32)
+    rejected = tl.full((), False, tl.int1)
+    draw_idx = tl.full((), 0, tl.int64)
+    if WIDTH > 1:
+        for i in range(WIDTH - 1):
+            p_i = tl.sum(tl.where(pos_idx == i, p_arr, 0.0), 0)
+            q_i = tl.sum(tl.where(pos_idx == i, q_arr, 0.0), 0)
+            if not rejected:
+                u = _curand_philox_uniform(seed, offset, draw_idx)
+                draw_idx = draw_idx + 1
+                accept_i = ((p_i > 0.0) & (q_i >= p_i)) | (u * p_i < q_i)
+                if not accept_i:
+                    pos = tl.full((), i, tl.int32)
+                    rejected = tl.full((), True, tl.int1)
+    independent_accepted = pos
+    if WIDTH > 1:
+        for i in range(WIDTH - 1):
+            if i >= pos:
+                p_i = tl.sum(tl.where(pos_idx == i, p_arr, 0.0), 0)
+                q_i = tl.sum(tl.where(pos_idx == i, q_arr, 0.0), 0)
+                u = _curand_philox_uniform(seed, offset, draw_idx)
+                draw_idx = draw_idx + 1
+                if (i != pos) & (((p_i > 0.0) & (q_i >= p_i)) | (u * p_i < q_i)):
+                    independent_accepted = independent_accepted + 1
+    u_res = _curand_philox_uniform(seed, offset, draw_idx)
+
+    if HAS_TOKEN_LIMITS:
+        offered = tl.minimum(tl.maximum(limit - 1, 0), WIDTH - 1)
+        accepted = tl.minimum(pos, offered)
+    else:
+        offered = tl.full((), WIDTH - 1, tl.int32)
+        accepted = pos
+
+    tl.store(IndependentAccepted + row, independent_accepted)
+    tl.store(EmittedDrafts + row, pos)
+    tl.store(RowPos + row, pos)
+    tl.store(RowU + row, u_res)
+    tl.store(OutValid + row, valid)
+    tl.store(OutOffered + row, offered)
+    tl.store(OutAccepted + row, tl.where(valid, accepted, 0))
+    tl.store(OutProposed + row, tl.where(valid, accepted + 1, 0))
+    tl.store(OutRngInc + row, tl.where(valid, tl.full((), RESERVATION, tl.int64), tl.full((), 0, tl.int64)))
+    tok_out = tl.where(valid & (pos_idx < pos), id_arr, tl.full((POS_PAD,), -1, tl.int64))
+    tl.store(OutTokens + row * WIDTH + pos_idx, tok_out, mask=pos_idx < WIDTH)
+    if WIDTH > 1:
+        surv_out = tl.where(valid, surv_arr, -1.0)
+        tl.store(OutSurvival + row * (WIDTH - 1) + pos_idx, surv_out, mask=pos_idx < WIDTH - 1)
+        use_real_draft = valid & (pos < limit - 1) & (pos < WIDTH - 1)
+        use_dummy_draft = valid & (pos == limit - 1) & (pos < WIDTH - 1)
+        safe_pos = tl.where(use_real_draft, pos, 0)
+        pos_base = (row.to(tl.int64) * (WIDTH - 1) + safe_pos.to(tl.int64)) * K
+        ps_ids = tl.load(DraftSupportIds + pos_base + k_idx, mask=use_real_draft & (k_idx < K), other=-1)
+        ps_probs = tl.load(DraftSupportProbs + pos_base + k_idx, mask=use_real_draft & (k_idx < K), other=0.0)
+        p_active = use_real_draft & (k_idx < K) & (ps_ids >= 0) & (ps_ids < V)
+        p_later = (ps_ids[:, None] == ps_ids[None, :]) & p_active[None, :] & (k_idx[None, :] > k_idx[:, None])
+        p_last = p_active & (tl.sum(p_later.to(tl.int32), axis=1) == 0)
+        out_ids = tl.where(
+            p_last,
+            ps_ids,
+            tl.where(use_dummy_draft & (k_idx == 0),
+                     tl.full((K_PAD,), 0, tl.int64),
+                     tl.full((K_PAD,), -1, tl.int64)),
+        )
+        out_probs = tl.where(p_last, ps_probs, tl.where(use_dummy_draft & (k_idx == 0), 1.0, 0.0))
+        tl.store(PosSupportIds + row.to(tl.int64) * K + k_idx, out_ids, mask=k_idx < K)
+        tl.store(PosSupportProbs + row.to(tl.int64) * K + k_idx, out_probs, mask=k_idx < K)
+
+
+@triton.jit
+def _sparse_residual_blocks_kernel(
+    TargetProbs, PosSupportIds, PosSupportProbs, RowValid, RowPos, TokenLimits,
+    BlockSum, BlockLastValid,
+    WIDTH: tl.constexpr, V: tl.constexpr, K: tl.constexpr, K_PAD: tl.constexpr,
+    BLOCKS: tl.constexpr, BLOCK: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    block = tl.program_id(1)
+    out_idx = row * BLOCKS + block
+    if tl.load(RowValid + row) == 0:
+        tl.store(BlockSum + out_idx, 0.0)
+        tl.store(BlockLastValid + out_idx, -1)
+        return
+    pos = tl.load(RowPos + row)
+    if HAS_TOKEN_LIMITS:
+        if pos >= tl.load(TokenLimits + row):
+            tl.store(BlockSum + out_idx, 0.0)
+            tl.store(BlockLastValid + out_idx, -1)
+            return
+    t0 = block * BLOCK
+    token = t0 + tl.arange(0, BLOCK)
+    inside = token < V
+    q_val = tl.load(TargetProbs + (row.to(tl.int64) * WIDTH + pos.to(tl.int64)) * V + token,
+                    mask=inside, other=0.0)
+    r_val = tl.where(inside & (q_val > 0.0), q_val, 0.0)
+    if WIDTH > 1:
+        k_idx = tl.arange(0, K_PAD)
+        s_ids = tl.load(PosSupportIds + row.to(tl.int64) * K + k_idx, mask=k_idx < K, other=-1)
+        s_probs = tl.load(PosSupportProbs + row.to(tl.int64) * K + k_idx, mask=k_idx < K, other=0.0)
+        in_tile = (k_idx < K) & (s_ids >= t0) & (s_ids < t0 + BLOCK) & (s_probs > 0.0)
+        if tl.sum(in_tile.to(tl.int32), 0) > 0:
+            for k in range(K):
+                sid = tl.load(PosSupportIds + row.to(tl.int64) * K + k)
+                if (sid >= t0) & (sid < t0 + BLOCK):
+                    sprob = tl.load(PosSupportProbs + row.to(tl.int64) * K + k)
+                    r_val = tl.where(token == sid, tl.maximum(q_val - sprob, 0.0), r_val)
+    tl.store(BlockSum + out_idx, tl.sum(r_val, 0))
+    tl.store(BlockLastValid + out_idx, tl.max(tl.where(inside & (r_val > 0.0), token, -1), 0))
+
+
+@triton.jit
+def _sparse_residual_sample_kernel(
+    TargetProbs, PosSupportIds, PosSupportProbs, RowValid, RowPos, RowU, TokenLimits,
+    BlockSum, BlockLastValid, OutTokens,
+    WIDTH: tl.constexpr, V: tl.constexpr, K: tl.constexpr, K_PAD: tl.constexpr,
+    BLOCKS: tl.constexpr, BLOCK_PAD: tl.constexpr, BLOCK: tl.constexpr,
+    HAS_TOKEN_LIMITS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if tl.load(RowValid + row) == 0:
+        return
+    pos = tl.load(RowPos + row)
+    if HAS_TOKEN_LIMITS:
+        if pos >= tl.load(TokenLimits + row):
+            tl.store(OutTokens + row * WIDTH + pos, tl.full((), 0, tl.int64))
+            return
+    b_idx = tl.arange(0, BLOCK_PAD)
+    block_sums = tl.load(BlockSum + row * BLOCKS + b_idx, mask=b_idx < BLOCKS, other=0.0)
+    block_last = tl.load(BlockLastValid + row * BLOCKS + b_idx, mask=b_idx < BLOCKS, other=-1)
+    total_sum = tl.sum(block_sums, 0)
+    u_target = tl.load(RowU + row) * total_sum
+    block_cdf = tl.cumsum(block_sums, 0)
+    hits = (b_idx < BLOCKS) & (block_cdf > u_target) & (block_last >= 0)
+    any_hit = tl.sum(hits.to(tl.int32), 0) > 0
+    global_last = tl.max(block_last, 0)
+    if not any_hit:
+        tl.store(OutTokens + row * WIDTH + pos, global_last.to(tl.int64))
+        return
+    win_block = tl.min(tl.where(hits, b_idx, BLOCKS), 0)
+    prefix_before = tl.sum(tl.where(b_idx == win_block - 1, block_cdf, 0.0), 0)
+    win_last = tl.sum(tl.where(b_idx == win_block, block_last, 0), 0)
+    t0 = win_block * BLOCK
+    token = t0 + tl.arange(0, BLOCK)
+    inside = token < V
+    q_val = tl.load(TargetProbs + (row.to(tl.int64) * WIDTH + pos.to(tl.int64)) * V + token,
+                    mask=inside, other=0.0)
+    r_val = tl.where(inside & (q_val > 0.0), q_val, 0.0)
+    if WIDTH > 1:
+        k_idx = tl.arange(0, K_PAD)
+        s_ids = tl.load(PosSupportIds + row.to(tl.int64) * K + k_idx, mask=k_idx < K, other=-1)
+        s_probs = tl.load(PosSupportProbs + row.to(tl.int64) * K + k_idx, mask=k_idx < K, other=0.0)
+        in_tile = (k_idx < K) & (s_ids >= t0) & (s_ids < t0 + BLOCK) & (s_probs > 0.0)
+        if tl.sum(in_tile.to(tl.int32), 0) > 0:
+            for k in range(K):
+                sid = tl.load(PosSupportIds + row.to(tl.int64) * K + k)
+                if (sid >= t0) & (sid < t0 + BLOCK):
+                    sprob = tl.load(PosSupportProbs + row.to(tl.int64) * K + k)
+                    r_val = tl.where(token == sid, tl.maximum(q_val - sprob, 0.0), r_val)
+    local_cdf = tl.cumsum(r_val, 0)
+    tok_hits = inside & (r_val > 0.0) & (prefix_before + local_cdf > u_target)
+    sampled = tl.min(tl.where(tok_hits, token, V), 0)
+    sampled = tl.where(sampled < V, sampled, win_last)
+    tl.store(OutTokens + row * WIDTH + pos, sampled.to(tl.int64))
+
+
+def _philox4x32_10_uniform_cpu(seed: int, offset: int, draw_idx: int) -> float:
+    """Exact CPU match to cuRAND Philox4_32_10 (subsequence 0) and curand_uniform."""
+    mask32 = 0xFFFFFFFF
+    seed_u64 = int(seed) & 0xFFFFFFFFFFFFFFFF
+    k0 = seed_u64 & mask32
+    k1 = (seed_u64 >> 32) & mask32
+    total = (int(offset) & 0xFFFFFFFFFFFFFFFF) + int(draw_idx)
+    block = total >> 2
+    lane = total & 3
+    c0 = block & mask32
+    c1 = (block >> 32) & mask32
+    c2 = 0
+    c3 = 0
+    for _ in range(10):
+        p0 = 0xD2511F53 * c0
+        p1 = 0xCD9E8D57 * c2
+        lo0, hi0 = p0 & mask32, (p0 >> 32) & mask32
+        lo1, hi1 = p1 & mask32, (p1 >> 32) & mask32
+        c0 = (hi1 ^ c1 ^ k0) & mask32
+        c1 = lo1
+        c2 = (hi0 ^ c3 ^ k1) & mask32
+        c3 = lo0
+        k0 = (k0 + 0x9E3779B9) & mask32
+        k1 = (k1 + 0xBB67AE85) & mask32
+    bits = (c0, c1, c2, c3)[lane]
+    f_bits = torch.tensor(float(bits), dtype=torch.float32)
+    return float((f_bits * 2.3283064365386963e-10 + 1.1641532182693481e-10).item())
+
+
 def _sliced(values: torch.Tensor) -> torch.Tensor:
     slices = VOCABULARY_SLICES if values.shape[-1] % VOCABULARY_SLICES == 0 else 1
     return values.unflatten(-1, (slices, values.shape[-1] // slices))
@@ -265,7 +596,8 @@ class PreparedSpeculativeDistributions:
             top_p_workspace=((probability_filter_workspace_size(batch * width, vocab),), torch.uint8))
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
-                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None, workspace=None):
+                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
+                 workspace=None, skip_zero_min_p_renorm=False):
         batch, width, vocab = logits.shape
         _geometry(batch, width)
         device = logits.device
@@ -303,7 +635,8 @@ class PreparedSpeculativeDistributions:
                                         device=device, workspace=workspace).items():
             setattr(self, name, tensor)
         from hyperflare_recipes.components.probability_normalization import PreparedProbabilityNormalization
-        self.normalization = PreparedProbabilityNormalization(self.probabilities, self.valid)
+        self.normalization = PreparedProbabilityNormalization(
+            self.probabilities, self.valid, unit_normalized_input=skip_zero_min_p_renorm)
         self._prepared = False
 
     def prepare_scores(self):
@@ -468,22 +801,63 @@ class PreparedStochasticVerification:
             offset=((batch,), torch.int64), independent_accepted=((batch,), torch.int32),
             emitted_drafts=((batch,), torch.int32))
 
+    @staticmethod
+    def sparse_scratch_layout(batch, width, vocab, support_size, *, validate_target_probs=True):
+        blocks = triton.cdiv(vocab, _SPARSE_BLOCK)
+        layout = dict(
+            seed_bits=((batch,), torch.int64),
+            offset=((batch,), torch.int64),
+            independent_accepted=((batch,), torch.int32),
+            emitted_drafts=((batch,), torch.int32),
+            row_pos=((batch,), torch.int32),
+            row_u=((batch,), torch.float32),
+            pos_support_ids=((batch, support_size), torch.int64),
+            pos_support_probs=((batch, support_size), torch.float32),
+            block_sum=((batch, blocks), torch.float32),
+            block_last_valid=((batch, blocks), torch.int32),
+        )
+        if validate_target_probs:
+            layout["target_block_mass"] = ((batch * width, blocks), torch.float32)
+        return layout
+
     def __init__(self, draft_probs, draft_token_ids, target_probs, requests, slots, generations,
                  live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
-                 workspace=None, dummy=None):
+                 workspace=None, dummy=None, draft_support_ids=None, draft_support_probs=None,
+                 validate_target_probs=True):
         batch, width, vocab = target_probs.shape
         _geometry(batch, width)
         device = target_probs.device
-        for value, shape, dtype, name in ((draft_probs, (batch, width - 1, vocab), torch.float32, "draft_probs"),
-                (draft_token_ids, (batch, width - 1), torch.int64, "draft_token_ids"),
-                (target_probs, (batch, width, vocab), torch.float32, "target_probs")):
-            _tensor(value, shape, dtype, device, name)
+        sparse = draft_support_ids is not None or draft_support_probs is not None
+        if sparse:
+            if draft_probs is not None or draft_support_ids is None or draft_support_probs is None:
+                raise ValueError("sparse verification requires draft_support_ids and draft_support_probs without dense draft_probs")
+            if (draft_support_ids.ndim != 3 or not 1 <= draft_support_ids.shape[2] <= _MAX_SPARSE_SUPPORT):
+                raise ValueError("sparse draft support requires [B,W-1,K] with 1 <= K <= 64")
+            support_size = draft_support_ids.shape[2]
+            for value, shape, dtype, name in (
+                    (draft_support_ids, (batch, width - 1, support_size), torch.int64, "draft_support_ids"),
+                    (draft_support_probs, (batch, width - 1, support_size), torch.float32, "draft_support_probs"),
+                    (draft_token_ids, (batch, width - 1), torch.int64, "draft_token_ids"),
+                    (target_probs, (batch, width, vocab), torch.float32, "target_probs")):
+                _tensor(value, shape, dtype, device, name)
+        else:
+            if draft_probs is None:
+                raise ValueError("dense verification requires draft_probs")
+            support_size = 0
+            for value, shape, dtype, name in ((draft_probs, (batch, width - 1, vocab), torch.float32, "draft_probs"),
+                    (draft_token_ids, (batch, width - 1), torch.int64, "draft_token_ids"),
+                    (target_probs, (batch, width, vocab), torch.float32, "target_probs")):
+                _tensor(value, shape, dtype, device, name)
         _metadata(requests, slots, generations, live_rows, batch, device)
         if vocab != requests.vocab_size:
             raise ValueError("verification vocabulary must match request state")
         for name in ("generation", "target_offset"):
             _tensor(getattr(rng, name), (requests.capacity,), torch.int64, device, f"rng.{name}")
+        self.sparse = sparse
+        self.support_size = support_size
+        self.validate_target_probs = bool(validate_target_probs)
         self.draft_probs, self.drafts, self.target_probs = draft_probs, draft_token_ids, target_probs
+        self.draft_support_ids, self.draft_support_probs = draft_support_ids, draft_support_probs
         self.state, self.slots, self.generations, self.live_rows, self.rng = requests, slots, generations, live_rows, rng
         self.draft_valid = torch.ones((batch, width - 1), dtype=torch.bool, device=device) if draft_valid is None else draft_valid
         self.target_valid = torch.ones((batch, width), dtype=torch.bool, device=device) if target_valid is None else target_valid
@@ -492,9 +866,14 @@ class PreparedStochasticVerification:
         self.output = SpeculativeAcceptance.allocate(batch, width, device) if output is None else output
         self.output.validate(batch, width, device)
         self.rows, self.columns = torch.arange(batch, device=device), torch.arange(width, device=device)
-        self.dummy = (torch.arange(vocab, device=device) == 0).float() if dummy is None else dummy
-        _tensor(self.dummy, (vocab,), torch.float32, device, "dummy probability distribution")
-        self.layout = self.scratch_layout(batch, width, vocab)
+        if sparse:
+            self.dummy = None
+            self.layout = self.sparse_scratch_layout(
+                batch, width, vocab, support_size, validate_target_probs=self.validate_target_probs)
+        else:
+            self.dummy = (torch.arange(vocab, device=device) == 0).float() if dummy is None else dummy
+            _tensor(self.dummy, (vocab,), torch.float32, device, "dummy probability distribution")
+            self.layout = self.scratch_layout(batch, width, vocab)
         for name, tensor in bind_scratch(self.layout,
                                         device=device, workspace=workspace).items():
             setattr(self, name, tensor)
@@ -505,15 +884,18 @@ class PreparedStochasticVerification:
         self._has_token_limits = token_limits is not None
         self._prepared = False
         self.broadcast = None
-        from .probability_mask import PreparedProbabilityMask
+        if sparse:
+            self.probability_masks = ()
+        else:
+            from .probability_mask import PreparedProbabilityMask
 
-        outputs = (self.safe_draft_probs, self.safe_target_probs)
-        self.probability_masks = (
-            PreparedProbabilityMask(self.draft_probs, self.safe_draft_probs, self.output.valid,
-                token_limits, self.dummy, limit_offset=1, outputs=outputs),
-            PreparedProbabilityMask(self.target_probs, self.safe_target_probs, self.output.valid,
-                token_limits, self.dummy, limit_offset=0, outputs=outputs),
-        )
+            outputs = (self.safe_draft_probs, self.safe_target_probs)
+            self.probability_masks = (
+                PreparedProbabilityMask(self.draft_probs, self.safe_draft_probs, self.output.valid,
+                    token_limits, self.dummy, limit_offset=1, outputs=outputs),
+                PreparedProbabilityMask(self.target_probs, self.safe_target_probs, self.output.valid,
+                    token_limits, self.dummy, limit_offset=0, outputs=outputs),
+            )
 
     def prepare_broadcast(self, **kwargs):
         from ignition.components.collectives import PreparedBroadcast
@@ -521,6 +903,11 @@ class PreparedStochasticVerification:
         self.broadcast = PreparedBroadcast(tuple(vars(self.output).values()), **kwargs)
 
     def prepare(self):
+        if self.sparse:
+            self._prepared = True
+            if self.target_probs.device.type == "cuda":
+                self()
+            return
         if self.target_probs.device.type != "cuda":
             raise ValueError("FlashInfer chain verification requires CUDA")
         from flashinfer import sampling
@@ -538,6 +925,8 @@ class PreparedStochasticVerification:
         for name in self.layout:
             setattr(self, name, None)
         self.draft_probs = None
+        self.draft_support_ids = None
+        self.draft_support_probs = None
         self.target_probs = None
         self.target_valid = None
         for mask in self.probability_masks:
@@ -562,7 +951,227 @@ class PreparedStochasticVerification:
             self.broadcast.functional(session=session)
         return self
 
-    def run(self, scratch, draft_probs, target_probs, target_valid, *, drafts=None, draft_valid=None, disjoint=False, slots=None, generations=None, live_rows=None, token_limits=None):
+    def _run_sparse_cuda(self, scratch, out, draft_support_ids, draft_support_probs, drafts, draft_valid,
+                         target_probs, target_valid, slots, generations, live_rows, token_limits):
+        batch, width, vocab = target_probs.shape
+        blocks = triton.cdiv(vocab, _SPARSE_BLOCK)
+        block_pad = max(2, triton.next_power_of_2(blocks))
+        k = self.support_size
+        k_pad = max(2, triton.next_power_of_2(k))
+        pos_pad = max(2, triton.next_power_of_2(width))
+        has_limits = token_limits is not None
+        limits_arg = slots if token_limits is None else token_limits
+        mass_arg = scratch["target_block_mass"] if self.validate_target_probs else scratch["block_sum"]
+        if self.validate_target_probs:
+            torch.library.wrap_triton(_validate_target_probs_kernel)[(batch * width, blocks)](
+                target_probs, target_valid, limits_arg, mass_arg,
+                WIDTH=width, V=vocab, BLOCKS=blocks, BLOCK=_SPARSE_BLOCK,
+                HAS_TOKEN_LIMITS=has_limits,
+            )
+        torch.library.wrap_triton(_sparse_chain_accept_kernel)[(batch,)](
+            draft_support_ids, draft_support_probs, drafts, target_probs, draft_valid, target_valid,
+            mass_arg, slots, generations, live_rows, self.state.generation, self.state.status,
+            self.state.seed.view(torch.int64), self.rng.generation, self.rng.target_offset, limits_arg,
+            out.token_ids, out.proposed_count, out.accepted_drafts, out.offered_drafts,
+            out.valid, out.rng_increment, out.survival,
+            scratch["seed_bits"], scratch["offset"], scratch["independent_accepted"],
+            scratch["emitted_drafts"], scratch["row_pos"], scratch["row_u"],
+            scratch["pos_support_ids"], scratch["pos_support_probs"],
+            CAPACITY=self.state.capacity, BATCH=batch, WIDTH=width, V=vocab,
+            K=k, K_PAD=k_pad, POS_PAD=pos_pad, BLOCKS=blocks, BLOCK_PAD=block_pad,
+            RUNNING_STATE=RUNNING, RESERVATION=self.draw_reservation,
+            HAS_TOKEN_LIMITS=has_limits, VALIDATE_TARGET=self.validate_target_probs,
+            enable_fp_fusion=False,
+        )
+        torch.library.wrap_triton(_sparse_residual_blocks_kernel)[(batch, blocks)](
+            target_probs, scratch["pos_support_ids"], scratch["pos_support_probs"],
+            out.valid, scratch["row_pos"], limits_arg,
+            scratch["block_sum"], scratch["block_last_valid"],
+            WIDTH=width, V=vocab, K=k, K_PAD=k_pad, BLOCKS=blocks, BLOCK=_SPARSE_BLOCK,
+            HAS_TOKEN_LIMITS=has_limits, enable_fp_fusion=False,
+        )
+        torch.library.wrap_triton(_sparse_residual_sample_kernel)[(batch,)](
+            target_probs, scratch["pos_support_ids"], scratch["pos_support_probs"],
+            out.valid, scratch["row_pos"], scratch["row_u"], limits_arg,
+            scratch["block_sum"], scratch["block_last_valid"], out.token_ids,
+            WIDTH=width, V=vocab, K=k, K_PAD=k_pad, BLOCKS=blocks, BLOCK_PAD=block_pad,
+            BLOCK=_SPARSE_BLOCK, HAS_TOKEN_LIMITS=has_limits, enable_fp_fusion=False,
+        )
+
+    def _run_sparse_cpu(self, scratch, out, draft_support_ids, draft_support_probs, drafts, draft_valid,
+                        target_probs, target_valid, slots, generations, live_rows, token_limits):
+        batch, width, vocab = target_probs.shape
+        rows = torch.arange(batch, device=target_probs.device)
+        safe, live = _live(self.state, slots, generations, live_rows, rows)
+        seed_bits = self.state.seed.view(torch.int64)[safe] ^ TARGET_RNG_DOMAIN
+        offsets = torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0)
+        scratch["seed_bits"].copy_(seed_bits)
+        scratch["offset"].copy_(offsets)
+
+        out.token_ids.fill_(-1)
+        if width > 1:
+            out.survival.fill_(-1.0)
+
+        for row in range(batch):
+            limit = int(token_limits[row].item()) if token_limits is not None else width
+            valid = bool(live[row].item())
+            if token_limits is not None:
+                valid = valid and (1 <= limit <= width)
+            for col in range(width):
+                if col < limit:
+                    if not bool(target_valid[row, col].item()):
+                        valid = False
+                    elif self.validate_target_probs:
+                        trow = target_probs[row, col]
+                        if not bool((torch.isfinite(trow) & (trow >= 0.0)).all().item()):
+                            valid = False
+                        else:
+                            tmass = float(trow.sum().item())
+                            if not (tmass == tmass and abs(tmass - 1.0) <= 1e-4):
+                                valid = False
+
+            p_vals = [1.0] * (width - 1)
+            q_vals = [1.0] * (width - 1)
+            safe_ids = [0] * (width - 1)
+            surv_vals = [-1.0] * (width - 1)
+            dedup_supports: list[dict[int, float]] = [{} for _ in range(width - 1)]
+            surv_prefix = 1.0
+
+            for col in range(width - 1):
+                d_used = col < limit - 1
+                t_used = col < limit
+                if d_used:
+                    draft_id = int(drafts[row, col].item())
+                    d_ok = bool(draft_valid[row, col].item()) and (0 <= draft_id < vocab)
+                    s_ids = draft_support_ids[row, col].tolist()
+                    s_probs = draft_support_probs[row, col].tolist()
+                    support_map: dict[int, float] = {}
+                    for sid, sprob in zip(s_ids, s_probs, strict=True):
+                        if sid == -1:
+                            continue
+                        if not (0 <= sid < vocab):
+                            d_ok = False
+                            continue
+                        support_map[sid] = sprob
+                    dedup_supports[col] = support_map
+                    q_mass = 0.0
+                    for sprob in support_map.values():
+                        if not (sprob == sprob and sprob >= 0.0 and sprob != float("inf")):
+                            d_ok = False
+                        else:
+                            q_mass += sprob
+                    if not (q_mass == q_mass and abs(q_mass - 1.0) <= 1e-4):
+                        d_ok = False
+                    if not d_ok:
+                        valid = False
+                    p_val = float(torch.tensor(support_map.get(draft_id, 0.0), dtype=torch.float32).item())
+                    safe_id = draft_id if (0 <= draft_id < vocab) else 0
+                else:
+                    p_val = 1.0
+                    safe_id = 0
+                q_val = float(target_probs[row, col, safe_id].item()) if t_used else 1.0
+                p_vals[col] = p_val
+                q_vals[col] = q_val
+                safe_ids[col] = safe_id
+                if p_val > 0.0:
+                    ratio = min(float(torch.tensor(q_val, dtype=torch.float32) / torch.tensor(p_val, dtype=torch.float32)), 1.0)
+                else:
+                    ratio = 1.0 if q_val > 0.0 else 0.0
+                surv_prefix = ratio if col == 0 else float(
+                    (torch.tensor(surv_prefix, dtype=torch.float32) * torch.tensor(ratio, dtype=torch.float32)).item()
+                )
+                surv_vals[col] = surv_prefix
+
+            if not valid:
+                p_vals = [1.0] * (width - 1)
+                q_vals = [1.0] * (width - 1)
+
+            seed_val = int(seed_bits[row].item())
+            off_val = int(offsets[row].item())
+            pos = width - 1
+            draw_idx = 0
+            for i in range(width - 1):
+                u = _philox4x32_10_uniform_cpu(seed_val, off_val, draw_idx)
+                draw_idx += 1
+                p_i = torch.tensor(p_vals[i], dtype=torch.float32)
+                q_i = torch.tensor(q_vals[i], dtype=torch.float32)
+                u_t = torch.tensor(u, dtype=torch.float32)
+                if (p_vals[i] > 0.0 and q_vals[i] >= p_vals[i]) or bool((u_t * p_i < q_i).item()):
+                    continue
+                pos = i
+                break
+            independent_accepted = pos
+            for i in range(pos, width - 1):
+                u = _philox4x32_10_uniform_cpu(seed_val, off_val, draw_idx)
+                draw_idx += 1
+                p_i = torch.tensor(p_vals[i], dtype=torch.float32)
+                q_i = torch.tensor(q_vals[i], dtype=torch.float32)
+                u_t = torch.tensor(u, dtype=torch.float32)
+                if i != pos and ((p_vals[i] > 0.0 and q_vals[i] >= p_vals[i]) or bool((u_t * p_i < q_i).item())):
+                    independent_accepted += 1
+            u_res = _philox4x32_10_uniform_cpu(seed_val, off_val, draw_idx)
+
+            offered = min(max(limit - 1, 0), width - 1) if token_limits is not None else width - 1
+            accepted = min(pos, offered)
+            scratch["independent_accepted"][row] = independent_accepted
+            scratch["emitted_drafts"][row] = pos
+            scratch["row_pos"][row] = pos
+            scratch["row_u"][row] = u_res
+            out.valid[row] = valid
+            out.offered_drafts[row] = offered
+            out.accepted_drafts[row] = accepted if valid else 0
+            out.proposed_count[row] = (accepted + 1) if valid else 0
+            out.rng_increment[row] = self.draw_reservation if valid else 0
+            if not valid:
+                continue
+            for col in range(pos):
+                out.token_ids[row, col] = safe_ids[col]
+            for col in range(width - 1):
+                out.survival[row, col] = surv_vals[col]
+            if pos >= limit:
+                out.token_ids[row, pos] = 0
+                continue
+            q_row = target_probs[row, pos].clamp_min(0.0).clone()
+            if pos < width - 1:
+                if pos < limit - 1:
+                    for sid, sprob in dedup_supports[pos].items():
+                        q_row[sid] = max(float(q_row[sid].item()) - sprob, 0.0)
+                elif pos == limit - 1:
+                    q_row[0] = max(float(q_row[0].item()) - 1.0, 0.0)
+            blocks = triton.cdiv(vocab, _SPARSE_BLOCK)
+            block_sums = torch.zeros(blocks, dtype=torch.float32)
+            block_last = torch.full((blocks,), -1, dtype=torch.int32)
+            for b_idx in range(blocks):
+                start = b_idx * _SPARSE_BLOCK
+                end = min(start + _SPARSE_BLOCK, vocab)
+                tile = q_row[start:end]
+                block_sums[b_idx] = tile.sum()
+                nz = torch.nonzero(tile > 0.0, as_tuple=False)
+                if nz.numel():
+                    block_last[b_idx] = start + int(nz[-1].item())
+            total_sum = block_sums.sum()
+            u_target = torch.tensor(u_res, dtype=torch.float32) * total_sum
+            block_cdf = torch.cumsum(block_sums, 0)
+            hits = (block_cdf > u_target) & (block_last >= 0)
+            if not bool(hits.any().item()):
+                out.token_ids[row, pos] = int(block_last.max().item())
+            else:
+                win_block = int(torch.nonzero(hits, as_tuple=False)[0].item())
+                prefix_before = block_cdf[win_block - 1] if win_block > 0 else torch.tensor(0.0, dtype=torch.float32)
+                start = win_block * _SPARSE_BLOCK
+                end = min(start + _SPARSE_BLOCK, vocab)
+                tile = q_row[start:end]
+                local_cdf = torch.cumsum(tile, 0)
+                tok_hits = (tile > 0.0) & (prefix_before + local_cdf > u_target)
+                if bool(tok_hits.any().item()):
+                    sampled = start + int(torch.nonzero(tok_hits, as_tuple=False)[0].item())
+                else:
+                    sampled = int(block_last[win_block].item())
+                out.token_ids[row, pos] = sampled
+
+    def run(self, scratch, draft_probs, target_probs, target_valid, *, drafts=None, draft_valid=None,
+            draft_support_ids=None, draft_support_probs=None, disjoint=False, slots=None,
+            generations=None, live_rows=None, token_limits=None):
         if not self._prepared:
             raise RuntimeError("chain verification requires prepare() before capture")
         functional = getattr(self, "_functional", False)
@@ -576,6 +1185,21 @@ class PreparedStochasticVerification:
                if functional else self.output)
         drafts = self.drafts if drafts is None else drafts
         draft_valid = self.draft_valid if draft_valid is None else draft_valid
+        if self.sparse:
+            support_ids = self.draft_support_ids if draft_support_ids is None else draft_support_ids
+            support_probs = self.draft_support_probs if draft_support_probs is None else draft_support_probs
+            if target_probs.device.type == "cuda":
+                self._run_sparse_cuda(scratch, out, support_ids, support_probs, drafts, draft_valid,
+                                      target_probs, target_valid, slots, generations, live_rows, token_limits)
+            else:
+                self._run_sparse_cpu(scratch, out, support_ids, support_probs, drafts, draft_valid,
+                                     target_probs, target_valid, slots, generations, live_rows, token_limits)
+            if self.broadcast is not None:
+                if functional:
+                    self.broadcast(tuple(vars(out).values()))
+                else:
+                    self.broadcast()
+            return out
         rows = torch.arange(target_probs.shape[0], device=target_probs.device) if functional else self.rows
         columns = torch.arange(target_probs.shape[1], device=target_probs.device) if functional else self.columns
         dummy = (torch.arange(target_probs.shape[-1], device=target_probs.device) == 0).float() if functional else self.dummy
@@ -584,6 +1208,7 @@ class PreparedStochasticVerification:
         if token_limits is None:
             valid = live & draft_valid.all(-1) & target_valid.all(-1)
             valid &= ((drafts >= 0) & (drafts < self.state.vocab_size)).all(-1)
+            draft_used = target_used = None
             ids = drafts
         else:
             target_used = columns[None, :] < token_limits[:, None]
@@ -591,14 +1216,15 @@ class PreparedStochasticVerification:
             valid = live & (draft_valid | ~draft_used).all(-1) & (target_valid | ~target_used).all(-1)
             valid &= (((drafts >= 0) & (drafts < self.state.vocab_size)) | ~draft_used).all(-1)
             valid &= (token_limits >= 1) & (token_limits <= target_probs.shape[1])
-            draft_probs = torch.where(draft_used[:, :, None], draft_probs, dummy)
-            target_probs = torch.where(target_used[:, :, None], target_probs, dummy)
             ids = torch.where(draft_used, drafts, 0)
-        for probabilities in (draft_probs, target_probs):
+        for probabilities, used in ((draft_probs, draft_used), (target_probs, target_used)):
             slices = _sliced(probabilities)
             entries = (torch.isfinite(slices) & (slices >= 0)).all(-1).all(-1)
             mass = slices.sum(-1).sum(-1)
-            valid &= (entries & torch.isfinite(mass) & ((mass - 1).abs() <= 1e-4)).all(-1)
+            col_ok = entries & torch.isfinite(mass) & ((mass - 1).abs() <= 1e-4)
+            if used is not None:
+                col_ok = col_ok | ~used
+            valid &= col_ok.all(-1)
         out.valid.copy_(valid)
         if disjoint or functional:
             self.probability_masks[0].run_disjoint(draft_source, scratch["safe_draft_probs"],

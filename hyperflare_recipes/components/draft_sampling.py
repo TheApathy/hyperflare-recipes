@@ -862,8 +862,8 @@ class PreparedDraftBlockBroadcast:
         batch, depth = drafts.shape
         if not proposals or len(proposals) != depth or any(p.broadcast is not None for p in proposals):
             raise ValueError("block proposal broadcast requires an unbroadcast complete proposal chain")
-        if (probabilities.shape[:2] != (batch, depth) or valid.shape != drafts.shape
-                or sampled.shape != (batch,)):
+        if ((probabilities is not None and probabilities.shape[:2] != (batch, depth))
+                or valid.shape != drafts.shape or sampled.shape != (batch,)):
             raise ValueError("block proposal outputs must cover every request and draft position")
         self.layout = self.broadcast_layout(batch, depth)
         examples = {key: torch.empty(shape, dtype=dtype, device=drafts.device)
@@ -890,6 +890,12 @@ class PreparedDraftBlockBroadcast:
         sampled.copy_(state["sampled"][-1])
         positions = torch.arange(drafts.shape[1], device=drafts.device)
         valid.copy_(state["valid"].T & active[:, None] & (positions[None, :] < limits[:, None] - 1))
+        if probabilities is None:
+            return (
+                state["support_ids"].permute(1, 0, 2).contiguous(),
+                state["support_probabilities"].permute(1, 0, 2).contiguous(),
+            )
         probabilities.zero_()
         probabilities.scatter_(2, state["support_ids"].permute(1, 0, 2),
                                state["support_probabilities"].permute(1, 0, 2))
+        return None
