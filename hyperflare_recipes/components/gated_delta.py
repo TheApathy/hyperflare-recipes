@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cached_property
 
 import torch
@@ -279,6 +279,18 @@ class PreparedGDN:
         expected.add("out_proj")
         if set(projections) != expected:
             raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
+        if (
+            not self.fused_qkvzba
+            and not self.fused_qkvz
+            and partitions is None
+            and (not scratch.projected_qkv.is_contiguous() or not scratch.z.is_contiguous())
+        ):
+            scratch = replace(
+                scratch,
+                projected_qkv=torch.zeros_like(scratch.projected_qkv, memory_format=torch.contiguous_format),
+                z=torch.zeros_like(scratch.z, memory_format=torch.contiguous_format),
+            )
+            self.scratch = scratch
 
         from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
 
