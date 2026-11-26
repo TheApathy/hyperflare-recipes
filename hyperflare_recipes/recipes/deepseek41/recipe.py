@@ -4,10 +4,27 @@
 
 """DeepSeek V4.1 Flash checkpoint and tensor-parallel memory geometry."""
 
+from pathlib import Path
 from types import MappingProxyType
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, Speculation
-from .config import replicated_attention_bytes
+from ignition.declaration import (
+    Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, Speculation, SpeculativeMethod,
+)
+from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+
+
+def _resolve_dfly2_checkpoint(snapshot, plan):
+    local = Path(snapshot) / "dfly2"
+    if (local / "config.json").is_file():
+        return str(local)
+    from huggingface_hub import snapshot_download
+
+    return str(snapshot_download(
+        DFLY2_REPOSITORY,
+        revision=DFLY2_REVISION,
+        cache_dir=plan.hub_cache,
+        allow_patterns=("config.json", "model.safetensors*", "*.index.json"),
+    ))
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -17,13 +34,17 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
     speculation = plan.speculation
     drafting = {} if speculation is None else {
+        "speculative_method": speculation.method,
         "speculative_widths": speculation.widths, "speculative_token_capacity": plan.speculative_token_capacity,
         "speculative_graph_budget": speculation.graph_budget,
         "speculative_fixed_width": speculation.fixed_width, "packed_verification": speculation.packed_verification,
         "draft_prefix_selection": speculation.draft_prefix_selection,
+        "draft_body_quantization": speculation.draft_body_quantization,
         "draft_head_quantization": speculation.draft_head_quantization,
         "markov_head_quantization": speculation.markov_head_quantization,
         "vocabulary_parallel_sampling": speculation.vocabulary_parallel_sampling}
+    if speculation is not None and speculation.method == "dfly2":
+        drafting["draft_checkpoint"] = _resolve_dfly2_checkpoint(snapshot, plan)
     config = PreparationConfig(mtp_only=plan.speculation is not None and plan.speculation.mtp_only,
         prompt_logprobs=plan.prompt_logprobs,
         compile_workers=plan.compile_workers, autotune_effort=plan.autotune_effort, tuning_replica=plan.tuning_replica,
@@ -52,7 +73,16 @@ def usage(prepared):
 RECIPE = Recipe(
     name="deepseek41", served_model_name="DeepSeek-V4.1-Flash", prepare=prepare, usage=usage,
     mla_compute_modes=("auto", "bf16"), mla_compute_mode="bf16", expert_scale_compression="csf",
-    draft_head_quantizations=("nvfp4", "mxfp8"), markov_head_quantizations=("nvfp4", "fp8"),
+    draft_head_quantizations=("nvfp4", "mxfp8"), draft_body_quantizations=("mxfp8",),
+    markov_head_quantizations=("nvfp4", "fp8"),
+    speculative_methods=MappingProxyType({
+        "dspark": SpeculativeMethod(MappingProxyType({
+            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (3, 4, 6)
+        }), draft_bytes=7_932_874_632),
+        "dfly2": SpeculativeMethod(MappingProxyType({
+            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (3, 4, 6)
+        }), draft_bytes=8_847_248_264),
+    }),
     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
     sampling_defaults=SamplingDefaults(temperature=1., top_p=1., top_k=-1,
