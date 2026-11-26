@@ -23,7 +23,7 @@ from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
-from .weights import QwenWeightLoader
+from .weights import QwenWeightLoader, allocate_expert_scale_scratch, gdn_packs_ba
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -47,12 +47,68 @@ class PreparedDecoderForward:
     def __init__(self, decoder):
         self.decoder = decoder
 
-    def __call__(self):
+    def _run(self, *, observe=False):
         decoder = self.decoder
         errors = None if decoder.embedding_injection is None else decoder.embedding_injection.validate()
         runtime = decoder.state.begin_runtime()
         runtime.injection_errors = errors
         decoder(runtime)
+        if observe:
+            state = decoder.state
+            return {
+                "target.live_counts": torch.cat((runtime.gdn.num_tokens, runtime.gdn.num_seqs)),
+                "target.starts": runtime.values["positions"],
+                "target.lengths": state.inputs.query_lengths[:state.rows],
+                "target.query_start_loc": runtime.gdn.query_start_loc,
+            }
+
+    def __call__(self):
+        self._run()
+
+    def observe(self):
+        """Execute the forward and return target prefill metadata for benchmark observers."""
+        return self._run(observe=True)
+
+
+# Transient per-layer staging and allocator headroom reserved while loading weights.
+_WEIGHT_LOAD_STAGING_BYTES = 2 << 30
+
+
+def planned_weight_load_bytes(
+    manifest: CheckpointManifest,
+    shard: TensorParallelShard,
+    *,
+    expert_scale_compression: str | None = None,
+    sm103: bool = False,
+) -> int:
+    """Estimate the rank-local CUDA bytes required to load model weights.
+
+    When CSF scales remain compressed on SM120/121, only one shared layer-sized
+    scale expansion buffer is allocated transiently instead of expanding all 48
+    routed-expert layers.
+    """
+    if expert_scale_compression not in (None, "csf"):
+        raise ValueError("Qwen3.8 expert scale compression must be None or 'csf'")
+    stored = sum(
+        tensor.nbytes for tensor in manifest.tensors.values()
+        if tensor.component not in ("mtp", "ple_tables")
+    )
+    csf_stored = sum(
+        tensor.nbytes for name, tensor in manifest.tensors.items()
+        if tensor.component == "decoder_experts" and (".nvfp4_csf_" in name or ".csf32_" in name)
+    )
+    if csf_stored > 0:
+        rank_layer_scales = 512 * (
+            ((1280 // shard.world_size + 127) // 128) * 128 * 160
+            + 2560 * (((40 // shard.world_size + 3) // 4) * 4)
+        )
+        if expert_scale_compression == "csf" and not sm103:
+            extra = rank_layer_scales
+        else:
+            extra = max(0, 48 * rank_layer_scales - csf_stored // shard.world_size)
+    else:
+        extra = 0
+    return -(-stored // shard.world_size) + extra + _WEIGHT_LOAD_STAGING_BYTES
 
 
 @dataclass(frozen=True)
@@ -62,7 +118,8 @@ class ModelWeights:
     Canonical quantized Linear and expert parameters remain on meta storage;
     their prepared replacements own the checkpoint's packed representations.
     PLE table ownership is separate because those tables reside in mapped host
-    memory. Expert layers expand their CSF block scales once at load.
+    memory. Routed expert layers keep CSF block scales compressed on SM120/121
+    when ``expert_scale_compression="csf"`` or expand them once at load otherwise.
     """
 
     tree: torch.nn.Module
@@ -75,23 +132,38 @@ class ModelWeights:
     def load(cls, manifest: CheckpointManifest, device: torch.device,
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
-             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False) -> ModelWeights:
+             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
+             expert_scale_compression: str | None = None) -> ModelWeights:
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Qwen3.8 expert scale compression must be None or 'csf'")
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
         device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
-        if torch.cuda.get_device_capability(device) not in SUPPORTED_CAPABILITIES:
+        capability = torch.cuda.get_device_capability(device)
+        if capability not in SUPPORTED_CAPABILITIES:
             raise ValueError(f"the Qwen recipe requires {SUPPORTED_ARCHITECTURES}")
-        if force_moe_decode_a16 and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        if force_moe_decode_a16 and capability not in ((12, 0), (12, 1)):
             raise ValueError("force_moe_decode_a16 requires SM120/121 packed NVFP4 experts")
+        sm103 = capability == (10, 3)
         free_bytes, _ = device_memory_info(device)
-        stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
-                     if tensor.component not in ("mtp", "ple_tables"))
+        required = planned_weight_load_bytes(
+            manifest, shard, expert_scale_compression=expert_scale_compression, sm103=sm103,
+        )
         # Additional layouts, state, graph memory, and cache pages are planned separately.
-        if free_bytes < stored // shard.world_size + (8 << 30):
-            raise MemoryError(f"model weight loading requires at least {stored // shard.world_size + (8 << 30)} free CUDA bytes; found {free_bytes}")
+        if free_bytes < required:
+            raise MemoryError(f"model weight loading requires at least {required} free CUDA bytes; found {free_bytes}")
         tree = create_model_tree(manifest)
         before = allocated_tensor_bytes(device)
+        has_csf_experts = any(
+            tensor.component == "decoder_experts" and (".nvfp4_csf_" in name or ".csf32_" in name)
+            for name, tensor in manifest.tensors.items()
+        )
+        scale_scratch = (
+            allocate_expert_scale_scratch(device, shard=shard)
+            if expert_scale_compression == "csf" and not sm103 and has_csf_experts
+            else None
+        )
         layers = []
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16) as loader:
@@ -147,7 +219,7 @@ class ModelWeights:
                     module.num_v_heads //= shard.world_size
                     module.conv_dim //= shard.world_size
                 attention = load_projections(attention_prefix)
-                moe = QwenMoeWeights.load(loader, layer)
+                moe = QwenMoeWeights.load(loader, layer, scale_scratch=scale_scratch)
                 module = tree.get_submodule(f"{prefix}.mlp")
                 module.gate.weight = torch.nn.Parameter(moe.router, requires_grad=False)
                 module.shared_expert_gate.weight = torch.nn.Parameter(moe.shared.gate, requires_grad=False)
@@ -181,7 +253,7 @@ class DecoderScratch:
 
     @classmethod
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
-                 hyperconnection_lowrank: int = 320):
+                 hyperconnection_lowrank: int = 320, pack_ba: bool | None = None):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -200,7 +272,8 @@ class DecoderScratch:
         block_input, block_output = zeros(tokens, 2560), zeros(tokens, 2560)
         projected = zeros(tokens, (hyperconnection_lowrank + 4 + 15) // 16 * 16)
         ple = PLEScratch.allocate(tokens, device)
-        gdn = GDNScratch.allocate(tokens, device, world_size=world_size, output=block_output)
+        gdn_pack_ba = gdn_packs_ba(world_size) if pack_ba is None else bool(pack_ba)
+        gdn = GDNScratch.allocate(tokens, device, world_size=world_size, output=block_output, pack_ba=gdn_pack_ba)
         qsa = QSAScratch.allocate(tokens, device, world_size=world_size, output=block_output)
         moe = QwenMoeScratch.allocate(tokens, device, intermediate=640 // world_size,
                                     output=block_output)
@@ -252,7 +325,11 @@ def _attention_plans(attention, *, is_qsa: bool) -> tuple:
         plans.append(proj.plan)
         plans.append(getattr(proj, "quantizer_plan", None))
     if is_qsa:
-        plans.extend((attention.plan, attention.writer, getattr(attention.sharded, "select_plan", None)))
+        plans.extend((
+            attention.plan,
+            getattr(getattr(attention, "output_gate", None), "plan", None),
+            getattr(attention.sharded, "select_plan", None),
+        ))
     else:
         plans.extend((
             getattr(attention, "conv_plan", None),
@@ -455,6 +532,7 @@ class PreparedDecoder:
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
         self.layers, self.reductions, self.pipelined_reductions = [], [], []
+        unpacked_gdn_scratch = None
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, layer_scratch.hyperconnection,
@@ -471,8 +549,26 @@ class PreparedDecoder:
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
                     qsa_shard_mode=qsa_shard_mode, coordinator=coordinator)
             else:
+                gdn_scratch = layer_scratch.gdn
+                projected_qkvz = getattr(gdn_scratch, "projected_qkvz", None)
+                projected_ba = getattr(gdn_scratch, "projected_ba", None)
+                if (
+                    "in_proj_qkvzba" not in layer_weights.attention
+                    and projected_qkvz is not None
+                    and projected_ba is not None
+                    and (not projected_qkvz.is_contiguous() or not projected_ba.is_contiguous())
+                ):
+                    if unpacked_gdn_scratch is None:
+                        from hyperflare_recipes.components.gated_delta import GDNScratch
+
+                        unpacked_gdn_scratch = GDNScratch.allocate(
+                            source.shape[0], source.device,
+                            world_size=48 // module.linear_attn.num_v_heads,
+                            output=gdn_scratch.output, pack_ba=False,
+                        )
+                    gdn_scratch = unpacked_gdn_scratch
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
-                    layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
+                    gdn_scratch, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
                     session=session, name=f"{prefix}.gdn", checkpoint_export=False,
                     workspace=workspaces, projection_workspace=workspaces,
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,

@@ -107,6 +107,6 @@ def test_prefix_identity_separates_draft_context_and_target_arithmetic():
     ]
     assert len(set(variants)) == len(variants)
     assert identity(
-        replace(dflash, parameters=replace(dflash.parameters, speculation=replace(dflash.parameters.speculation, draft_tokens=0))),
+        replace(dflash, parameters=replace(dflash.parameters, speculation=replace(dflash.parameters.speculation, draft_tokens=0, graph_budget=None))),
         draft,
     ) == baseline

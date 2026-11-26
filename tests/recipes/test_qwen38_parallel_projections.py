@@ -32,7 +32,20 @@ def weights(request):
     prefix = f"{TEXT_PREFIX}.layers.0.linear_attn"
     with QwenWeightLoader(manifest, "cuda", prefixes=(prefix,),
                           shard=TensorParallelShard(0, request.param)) as loader:
-        return loader.load_gdn_projections(prefix)
+        shard = loader.shard
+        qkv = shard.fused_partitions((2048, 2048, 6144))
+        value = shard.partition(6144)
+        heads = shard.partition(48)
+        return {
+            "in_proj_qkvz": loader.load_linear_group(
+                (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
+                row_ranges=(*qkv, value),
+            ),
+            "in_proj_ba": loader.load_linear_group(
+                (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"),
+                row_ranges=(heads, heads),
+            ),
+        }
 
 
 @pytest.mark.parametrize("rows", [1, 8])

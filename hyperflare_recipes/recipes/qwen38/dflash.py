@@ -196,7 +196,7 @@ class PreparedQwenContextAbsorption:
         decoder.functional(session=session)
         decoder.release_outputs()
 
-    def __call__(self):
+    def _run(self, *, observe=False):
         decoder = self.decoder
         errors = None if decoder.embedding_injection is None else decoder.embedding_injection.validate()
         runtime = decoder.state.begin_runtime()
@@ -209,6 +209,20 @@ class PreparedQwenContextAbsorption:
         runtime.capture_metadata = metadata
         _, _, auxiliary, _ = decoder(runtime)
         self.context(auxiliary.draft_features, metadata.lengths, metadata)
+        if observe:
+            return {
+                "target.live_counts": torch.cat((runtime.gdn.num_tokens, runtime.gdn.num_seqs)),
+                "target.starts": metadata.starts,
+                "target.lengths": metadata.lengths,
+                "target.query_start_loc": metadata.query_start_loc,
+            }
+
+    def __call__(self):
+        self._run()
+
+    def observe(self):
+        """Execute the prefill forward and return target metadata for benchmark observers."""
+        return self._run(observe=True)
 
 
 class SpeculativePreparation(DFlash2Preparation):
@@ -216,7 +230,7 @@ class SpeculativePreparation(DFlash2Preparation):
                  workspaces, rotary, cache, table, session, completion, frame, sequence,
                  context, prefill_capacity, max_cache_pages, draft_head=None,
                  runtime=None, vocabulary_runtime=None, coordinator=None, verification_width=8,
-                 sampling_workspace=None, gather_runtime=None, result_runtime=None,
+                 study_width=None, sampling_workspace=None, gather_runtime=None, result_runtime=None,
                  shortlist_runtime=None, qsa_gather_runtime=None,
                  block_proposal_broadcast=False, shortlist_only=False):
         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
@@ -226,9 +240,10 @@ class SpeculativePreparation(DFlash2Preparation):
         self.decoders, self.owners = [], []
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
         self.draft_tables = None
+        width = verification_width if study_width is None else study_width
         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
         self.records = GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
-            key_heads=heads // 3, value_heads=heads, width=verification_width)
+            key_heads=heads // 3, value_heads=heads, width=width)
         facade = SimpleNamespace(config=SimpleNamespace(
             text={"hidden_size": 2560, "vocab_size": 248320}, draft=draft_config),
             draft=draft_weights, shard=weights.shard)
@@ -241,8 +256,8 @@ class SpeculativePreparation(DFlash2Preparation):
             head=weights.tree.lm_head.weight if draft_head is None else draft_head,
             page_tokens=64, completion=completion, frame=frame, sequence=sequence,
             session=session, workspace=workspaces, verification_width=verification_width,
-            runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-            block_size=draft_config.block_size, gather_runtime=gather_runtime,
+            study_width=study_width, runtime=runtime, vocabulary_runtime=vocabulary_runtime,
+            coordinator=coordinator, block_size=draft_config.block_size, gather_runtime=gather_runtime,
             result_runtime=result_runtime, shortlist_runtime=shortlist_runtime,
             block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only)
 

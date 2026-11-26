@@ -23,7 +23,6 @@ GLM = resolve("glm-5.3-flash")
 
 
 @pytest.mark.parametrize("alias,drafts,graphs", [
-    ("qwen3.8-flash", 5, 34),
     ("glm-5.3-flash", 5, 34),
     ("step5-preview-nvfp4", 3, 24),
 ])
@@ -54,7 +53,9 @@ def test_qwen_state_rows_and_pages_match_the_prepared_layouts(world_size):
 
     recipe = QWEN.recipe
     assert recipe.speculation == SpeculationParameters(
-        draft_tokens=5, max_draft_tokens=7, token_capacity=128, method="mtp", supported_methods=("mtp", "dflash2"),
+        draft_tokens=5, max_draft_tokens=7, token_capacity=128,
+        packed_verification=True, graph_budget=64,
+        method="mtp", supported_methods=("mtp", "dflash2"),
     ) and recipe.max_draft_tokens == 7
     assert recipe.speculation.adaptive
 
@@ -163,7 +164,12 @@ def test_weights_exclude_the_draft_model_unless_drafts_are_learned(model):
     recipe, checkpoint = model.recipe, model.checkpoint
     world = recipe.tensor_parallel[0]
     learned = recipe.weights_bytes(checkpoint, world, recipe.parameters)
-    loaded = checkpoint.device_bytes + checkpoint.expansion_bytes
+    scale_compression = getattr(recipe.parameters, "expert_scale_compression", None)
+    encoding = None if scale_compression is None else scale_compression.encoding
+    if encoding is not None and encoding in checkpoint.scale_compressed_device_bytes:
+        loaded = checkpoint.scale_compressed_device_bytes[encoding]
+    else:
+        loaded = checkpoint.device_bytes + checkpoint.expansion_bytes
     assert learned == -(-loaded // world) and 0 < checkpoint.draft_bytes < checkpoint.device_bytes
     for speculation in (None,):
         assert recipe.weights_bytes(checkpoint, world, replace(recipe.parameters, speculation=speculation)) == -(

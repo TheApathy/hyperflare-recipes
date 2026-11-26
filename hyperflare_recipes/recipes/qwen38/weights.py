@@ -64,6 +64,19 @@ def expert_memory_plan(
     return ExpertMemoryPlan(ids, sizes["packed"], sizes["csf"], sizes["scalar"], len(ids) * 307200)
 
 
+def gdn_packs_ba(world_size: int) -> bool:
+    """Whether GDN QKV/Z and B/A projections pack into a 32-byte-aligned BF16 row layout.
+
+    Combined GDN input width is 16,480 (10,240 QKV + 6,144 Z + 96 B/A). At TP1
+    (16,480 / 96) and TP2 (8,240 / 48), both the combined row stride and B/A width
+    are multiples of 16 BF16 elements (32 bytes). At TP4 (4,120 / 24), B/A is only
+    8-element aligned, so QKV/Z and B/A stay separate.
+    """
+    if type(world_size) is not int or world_size <= 0 or 48 % world_size:
+        raise ValueError("GDN tensor-parallel world size must divide 48")
+    return (16480 // world_size) % 16 == 0 and (96 // world_size) % 16 == 0
+
+
 def allocate_expert_scale_scratch(
     device: torch.device | str, expert_count: int = 512, *, shard: TensorParallelShard = TensorParallelShard(0, 1)
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -143,21 +156,34 @@ class QwenWeightLoader(DirectWeightLoader):
         qkv = self.shard.fused_partitions((2048, 2048, 6144))
         value = self.shard.partition(6144)
         heads = self.shard.partition(48)
+        qkvz_parts = (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",)
+        ba_parts = (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a")
+        if (
+            gdn_packs_ba(self.shard.world_size)
+            and len({self.linear_format(part) for part in (f"{prefix}.in_proj_qkv", f"{prefix}.in_proj_z", *ba_parts)}) == 1
+        ):
+            return {
+                "in_proj_qkvzba": self.load_linear_group(
+                    (*qkvz_parts, *ba_parts),
+                    row_ranges=(*qkv, value, heads, heads)),
+                "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+            }
         return {
-            "in_proj_qkvz": self.load_linear_group(
-                (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
-                row_ranges=(*qkv, value)),
-            "in_proj_ba": self.load_linear_group(
-                (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"), row_ranges=(heads, heads)),
+            "in_proj_qkvz": self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value)),
+            "in_proj_ba": self.load_linear_group(ba_parts, row_ranges=(heads, heads)),
             "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
         }
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
+        q_first, q_last = self.shard.partition(12288)
+        heads = range(q_first // 512, q_last // 512)
+        q_ranges = tuple((head * 512, head * 512 + 256) for head in heads)
+        gate_ranges = tuple((head * 512 + 256, head * 512 + 512) for head in heads)
         kv = tuple(head * 256 for head in self.shard.replicated_partition(2))
         return {
-            "qkv_proj": self.load_linear_group(
-                tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj")),
-                row_ranges=(self.shard.partition(12288), kv, kv)),
+            "qgkv_proj": self.load_linear_group(
+                (f"{prefix}.q_proj",) * (2 * len(heads)) + (f"{prefix}.k_proj", f"{prefix}.v_proj"),
+                row_ranges=(*q_ranges, *gate_ranges, kv, kv)),
             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(6144)),
             "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
         }

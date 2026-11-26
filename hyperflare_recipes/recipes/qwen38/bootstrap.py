@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from pathlib import Path
 
 import torch
@@ -57,6 +57,7 @@ from .checkpoint_schema import (
     REVISION,
 )
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.selection import BenchmarkSelection
 from ignition.progress import phase
 
 from .recipe import Qwen38Parameters, RECIPE
@@ -107,6 +108,7 @@ class PreparationConfig(BasePreparationConfig):
     # Each rank's host when ranks run on separate hosts; devices are then host-local ordinals.
     hosts: tuple[str, ...] | None = None
     pages: int | None = None
+    benchmark_selection: BenchmarkSelection | None = None
     draft_snapshot: Path | None = None
 
     @property
@@ -116,6 +118,14 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def force_moe_decode_a16(self) -> bool:
         return self.parameters.force_moe_decode_a16
+
+    @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
+    def packed_verification(self) -> bool:
+        return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
 
     @property
     def online_mxfp8(self) -> bool:
@@ -154,6 +164,8 @@ class PreparationConfig(BasePreparationConfig):
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                 not self.mtp or self.speculative_method != "dflash2"):
             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("Qwen3.8 expert scale compression must be None or 'csf'")
         if self.speculative_method not in ("mtp", "dflash2"):
             raise ValueError("speculative method must be mtp or dflash2")
         if self.mtp and self.speculative_method == "dflash2":
@@ -210,11 +222,35 @@ class PreparationConfig(BasePreparationConfig):
         if self.speculative_fixed_width is not None and (
                 type(self.speculative_fixed_width) is not int or self.speculative_fixed_width not in widths):
             raise ValueError("fixed verification width must belong to the prepared catalog")
+        selection = self.benchmark_selection
+        if selection is not None:
+            if (not self.mtp and not selection.prefill_chunk) or self.prompt_logprobs or self.mixed_prefill:
+                raise ValueError("benchmark preparation requires speculative unscored text graphs")
+            if not selection.prefill_chunk:
+                if not self.mtp or self.speculative_method != "dflash2":
+                    raise ValueError("Qwen3.8 round and study benchmarks require --speculative-method dflash2")
+                widths = selection.selected_study_widths if selection.speculation_study else (selection.width,)
+                if any(width > 8 for width in widths):
+                    raise ValueError("Qwen3.8 benchmark supports verification width 8")
+            if selection.max_batch > self.max_active or (not selection.prefill_chunk and not selection.speculation_study
+                    and not set(selection.selected_verification_widths) <= set(self.speculative_widths)):
+                raise ValueError("benchmark shapes exceed the configured request or width capacities")
+            if selection.required_context > self.context:
+                raise ValueError("benchmark workload and output allowance must fit the context")
+            if selection.prefill_chunk and selection.prefill_chunk != self.prefill_chunk_size:
+                raise ValueError("benchmark chunk must match the prepared prefill chunk")
+            if (not selection.prefill_chunk and self.speculative_token_capacity is not None
+                    and selection.max_batch * selection.width > self.speculative_token_capacity):
+                raise ValueError("benchmark shapes exceed the speculative token capacity")
+        _ = self.speculative_round_shapes
 
     @property
     def preparation_pages(self):
         # One prefill chunk plus partial and verification-boundary pages for each row.
-        return self.pages if self.pages is not None else self.prefill_chunk_size // 64 + 2 * self.request_capacity
+        pages = self.pages if self.pages is not None else self.prefill_chunk_size // 64 + 2 * self.request_capacity
+        if self.benchmark_selection is not None:
+            pages = max(pages, self.benchmark_selection.physical_pages(64))
+        return pages
 
     @property
     def preparation_state_rows(self):
@@ -230,9 +266,22 @@ class PreparationConfig(BasePreparationConfig):
         return batch_capacities(self.max_active)
 
     @property
+    def decode_tokens(self):
+        if self.benchmark_selection is not None and self.benchmark_selection.speculation_study:
+            return self.benchmark_selection.width
+        return max((packed for _, _, packed in self.speculative_round_shapes), default=self.request_capacity)
+
+    @property
+    def decode_samples(self):
+        samples = max((batch * width for batch, width, _ in self.speculative_round_shapes), default=self.request_capacity)
+        if self.benchmark_selection is not None and self.benchmark_selection.speculation_study:
+            return max(samples, self.benchmark_selection.width)
+        return samples
+
+    @property
     def token_capacity(self):
         return max(self.prefill_chunk_size,
-                   max((b * w for b, w in self.speculative_shapes), default=0) if self.mtp else self.request_capacity,
+                   self.decode_tokens if self.mtp else self.request_capacity,
                    max((p + (b - 1) * w for _, b, w, p in self.mixed_shapes), default=0))
 
     @property
@@ -248,7 +297,31 @@ class PreparationConfig(BasePreparationConfig):
                                         self.speculative_token_capacity if enabled else None))
 
     @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        from ignition.components.capacity import parallel_speculative_shapes, speculative_shapes
+
+        if not self.mtp:
+            return ()
+        if self.benchmark_selection is not None:
+            if self.benchmark_selection.speculation_study:
+                return ((1, 8, 8),)
+            return self.benchmark_selection.speculative_round_shapes
+        if self.packed_verification and self.speculative_method == "dflash2":
+            return parallel_speculative_shapes(
+                self.max_active, self.speculative_widths, self.speculative_token_capacity,
+                self.speculative_graph_budget or 64, fixed_width=self.speculative_fixed_width,
+            )
+        return tuple(
+            (batch, width, batch * width)
+            for batch, width in speculative_shapes(
+                self.max_active, self.speculative_widths, self.speculative_token_capacity
+            )
+        )
+
+    @property
     def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        if self.benchmark_selection is not None or (self.packed_verification and self.speculative_method == "dflash2"):
+            return tuple(sorted({(batch, width) for batch, width, _ in self.speculative_round_shapes}))
         from ignition.components.capacity import speculative_shapes
 
         return speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
@@ -261,7 +334,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self):
-        return max((width for _, width in self.speculative_shapes), default=1) if self.mtp else 1
+        return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
 def _identity(manifest, world_size=1, *, config=None, draft_config=None):
@@ -275,7 +348,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
-            shard_hyperconnections=config.shard_hyperconnections)
+            shard_hyperconnections=config.shard_hyperconnections,
+            expert_scale_compression=config.expert_scale_compression)
         value["draft"] = None
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,
@@ -284,7 +358,37 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
                 from .draft_config import REPOSITORY, REVISION as draft_revision
 
                 value["draft"].update(repository=REPOSITORY, revision=draft_revision, config=draft_config.text)
+            if config.benchmark_selection is not None and config.benchmark_selection.selected_study_widths:
+                value["speculation_study_blocks"] = config.benchmark_selection.selected_study_widths
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _benchmark_state(buffers, state, cache, requests, speculation, study_owners, *, pages):
+    snapshot = {name: tensor for name, tensor in buffers.items() if name != "state_pool"}
+    snapshot["state_pool"] = state.backing[:int(state.memory_capacity[0].item())]
+    for layer, value in cache.items():
+        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+            snapshot[f"cache.{layer}.{name}"] = getattr(value, name)[:pages]
+        for name in ("raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
+            snapshot[f"cache.{layer}.{name}"] = getattr(value, name)
+    snapshot.update((f"request.{item.name}", getattr(requests, item.name)) for item in dataclass_fields(requests))
+    if speculation is not None:
+        snapshot.update((f"speculation.rng.{item.name}", getattr(speculation.rng, item.name))
+                        for item in dataclass_fields(speculation.rng))
+        snapshot["speculation.previous_accepted"] = speculation.previous_accepted
+        if hasattr(speculation, "generation"):
+            snapshot["speculation.generation"] = speculation.generation
+            snapshot["speculation.offset"] = speculation.offset
+        else:
+            snapshot["speculation.draft_rng_generation"] = speculation.draft_rng_generation
+            snapshot["speculation.draft_rng_offset"] = speculation.draft_rng_offset
+    for width, study_owner in study_owners.items():
+        snapshot.update((f"study{width}.rng.{item.name}", getattr(study_owner.rng, item.name))
+                        for item in dataclass_fields(study_owner.rng))
+        snapshot[f"study{width}.previous_accepted"] = study_owner.previous_accepted
+        snapshot[f"study{width}.generation"] = study_owner.generation
+        snapshot[f"study{width}.offset"] = study_owner.offset
+    return snapshot
 
 
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -343,7 +447,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         transient.enter_context(core_storage.transient())
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
-        force_moe_decode_a16=config.force_moe_decode_a16)
+        force_moe_decode_a16=config.force_moe_decode_a16,
+        expert_scale_compression=config.expert_scale_compression)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -379,7 +484,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             draft_head = converters[config.draft_head_quantization](head)
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
-    sample_rows = max(batch * width for batch, width in config.speculative_shapes) if config.mtp else config.request_capacity
+    sample_rows = config.decode_samples if config.mtp else config.request_capacity
     sample_rows += bool(config.mixed_shapes)
     draft_rows = config.request_capacity * draft_config.block_size if has_dflash else 0
     vocabulary_rows = max(sample_rows, draft_rows)
@@ -438,7 +543,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             shortlist_gather_collective = create_all_gather_runtime(group, device,
                 max_rows=draft_rows, columns=shortlist_cols * shard.world_size, ipc=ipc)
         if shard.world_size in (2, 4):
-            qsa_decode_max_rows = min(128, max(config.request_capacity, sample_rows))
+            qsa_decode_max_rows = min(128, max(config.request_capacity,
+                config.decode_tokens if config.mtp else config.request_capacity))
             if config.context % (64 * shard.world_size) == 0 and qsa_decode_max_rows > 0:
                 qsa_decode_gather_collective = create_all_gather_runtime(
                     group, device, max_rows=qsa_decode_max_rows, columns=2048 * shard.world_size, ipc=ipc
@@ -457,11 +563,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
+                   "expert_scale_compression": config.expert_scale_compression,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
-    graphs = {}
+    graphs, studies, observers = {}, {}, None
     try:
         with phase(progress, "Allocate model state"):
             speculative_tokens = 7 if config.mtp else 0
@@ -481,9 +588,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             requests = DeviceRequestState.allocate(device, capacity=slots)
             sampling_workspace = None
             inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots)
+            pack_ba = any("in_proj_qkvzba" in layer.attention for layer in weights.layers)
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
-                hyperconnection_lowrank=320 // shard.world_size if config.shard_hyperconnections else 320)
+                hyperconnection_lowrank=320 // shard.world_size if config.shard_hyperconnections else 320,
+                pack_ba=pack_ba)
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             rotary = RotaryTables.allocate(weights.tree.config.text_config, config.context, device)
             cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, 2 // shard.world_size))
@@ -510,6 +619,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 "sampling_grammar_mask": requests.grammar_mask, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
             functions, signatures, decoders, owners = {}, {}, [], []
             speculation = None
+            study_owners = {}
+            study_widths = (
+                config.benchmark_selection.selected_study_widths
+                if config.benchmark_selection is not None
+                else ()
+            )
             if config.mtp:
                 if has_dflash:
                     from .dflash import SpeculativePreparation
@@ -531,30 +646,55 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     sampling_workspace=sampling_workspace,
                     verification_width=max(config.speculative_widths), **collectives)
                 buffers.update(speculation.buffers())
+                if has_dflash and study_widths:
+                    for study_width in study_widths:
+                        study_owners[study_width] = SpeculativePreparation(weights=weights, **draft_options,
+                            pool=state, requests=requests, inputs=inputs, scratch=scratch, workspaces=workspaces,
+                            rotary=rotary, cache=cache, table=table, session=session, completion=completion,
+                            frame=frame, sequence=sequence, context=config.context,
+                            prefill_capacity=config.token_capacity, max_cache_pages=planned_pages,
+                            sampling_workspace=sampling_workspace,
+                            study_width=study_width, **collectives)
         scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
             runtime=collective, coordinator=coordinator)
-        graph_modes = serving_modes(config.mtp, config.mtp_only)
-        terminal_capacities = _terminal_prefill_capacities(
-            config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
+        prefill_sizes = config.prefill_capacities
+        batch_sizes = config.batch_capacities
+        prefill_only = False
+        vision_capacities = (16384, 4096, 1024, 256)
+        if config.benchmark_selection is not None:
+            prefill_sizes = config.benchmark_selection.prefill_capacities(config.prefill_chunk_size)
+            batch_sizes = config.benchmark_selection.batches
+            prefill_only = bool(config.benchmark_selection.prefill_chunk)
+            vision_capacities = ()
+        graph_modes = (
+            (config.mtp,)
+            if config.benchmark_selection is not None
+            else serving_modes(config.mtp, config.mtp_only)
         )
-        graph_count = (4 + len(graph_modes) * (prefill_graph_count(config.prefill_capacities, scoring)
-                                              + len(terminal_capacities)
-                                              + 4 * len(config.batch_capacities))
-                       + (len(config.batch_capacities) if False in graph_modes else 0)
-                       + (len(config.speculative_shapes) if config.mtp else 0)
+        terminal_capacities = _terminal_prefill_capacities(
+            prefill_sizes, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
+        )
+        maintenance_modes = ("init",) if prefill_only else ("init", "restore", "snapshot")
+        round_shapes = config.speculative_round_shapes if speculation is not None else ()
+        graph_count = (len(vision_capacities)
+                       + len(graph_modes) * (prefill_graph_count(prefill_sizes, scoring)
+                                             + len(terminal_capacities)
+                                             + (len(maintenance_modes) + (0 if prefill_only else 1)) * len(batch_sizes))
+                       + (len(batch_sizes) if False in graph_modes and not prefill_only else 0)
+                       + len(round_shapes)
                        + len(config.mixed_shapes))
         with phase(progress, "Construct graph catalog", total=graph_count) as stage:
-            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0):
+            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0, packed=0):
                 if kind == "scored_prefill":
                     function = PreparedScoredPrefill(function, requests, inputs)
                     fields = (*fields, "prompt_target_tokens")
                 functions[name] = function
                 signatures[name] = GraphSignature(kind, batch, tokens, tuple(fields), speculation_enabled=enabled,
-                                                  prefill_capacity=prefill_capacity)
+                                                  prefill_capacity=prefill_capacity, packed_token_capacity=packed)
                 stage.update(advance=1)
 
             vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
-            for capacity in (16384, 4096, 1024, 256):
+            for capacity in vision_capacities:
                 s = vision_scratch[capacity] = VisionScratch.allocate(capacity, device)
                 handoff = PreparedVisionHandoff(vision_inputs, features, requests, s.output, completion, frame, sequence,
                                                pixels=s.patches)
@@ -574,8 +714,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 suffix = "-no-mtp" if config.mtp and not enabled else ""
                 forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
                                   *(("draft_page_tables",) if enabled and has_mtp else ()))
-                modes = prefill_modes(config.prefill_capacities,
-                    () if enabled else reversed(config.batch_capacities), scoring)
+                modes = prefill_modes(prefill_sizes,
+                    () if enabled or prefill_only else reversed(batch_sizes), scoring)
                 for kind, mode, capacities in modes:
                     for capacity in capacities:
                         variants = (
@@ -633,16 +773,20 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                             decoders.append(decoder)
 
             if speculation is not None:
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
-                                  *(("draft_page_tables",) if has_mtp else ()))
-                fields = (*forward_fields, *(name for name in speculation.buffers() if name != "draft_page_tables"))
-                for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
-                    name = f"speculative{batch}x{width}"
-                    operation = speculation.round(batch, width, name)
-                    operation.prepare()
-                    if not has_dflash:
-                        operation.functional(session=session)
-                    add(name, operation, "speculative", batch, width, fields, enabled=True)
+                if round_shapes:
+                    forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                                      *(("draft_page_tables",) if has_mtp else ()))
+                    fields = (*forward_fields, *(name for name in speculation.buffers() if name != "draft_page_tables"))
+                    for batch, width, packed in sorted(round_shapes, key=lambda shape: (shape[2], shape[0]), reverse=True):
+                        if has_dflash:
+                            name = f"speculative{batch}x{width}p{packed}"
+                            operation = speculation.round(batch, width, name, target_token_capacity=packed)
+                        else:
+                            name = f"speculative{batch}x{width}"
+                            operation = speculation.round(batch, width, name)
+                            operation.prepare()
+                            operation.functional(session=session)
+                        add(name, operation, "speculative", batch, width, fields, enabled=True, packed=packed)
                 decoders.extend(speculation.decoders)
                 owners.append(speculation)
 
@@ -676,19 +820,20 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 suffix = "-no-mtp" if config.mtp and not enabled else ""
                 forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
                                   *(("draft_page_tables",) if enabled and has_mtp else ()))
-                for capacity in reversed(config.batch_capacities):
-                    name = f"resume{capacity}" + suffix
-                    resume = PreparedResume(inputs, requests, state, scratch.sample_hidden[:capacity],
-                        scratch.logits[:capacity], weights.tree.lm_head.weight, completion, frame, sequence,
-                        session=session, name=name, vocabulary_runtime=vocabulary_collective,
-                        result_runtime=result_collective,
-                        local_logits=None if scratch.local_logits is None else scratch.local_logits[:capacity],
-                        coordinator=coordinator, sampling_workspace=sampling_workspace)
-                    resume.functional(session=session)
-                    forward = speculation.resume(resume) if enabled else resume
-                    add(name, forward, "resume", capacity, 1, forward_fields, enabled=enabled)
-                    owners.append(resume)
-                    for mode in ("init", "restore", "snapshot"):
+                for capacity in reversed(batch_sizes):
+                    if not prefill_only:
+                        name = f"resume{capacity}" + suffix
+                        resume = PreparedResume(inputs, requests, state, scratch.sample_hidden[:capacity],
+                            scratch.logits[:capacity], weights.tree.lm_head.weight, completion, frame, sequence,
+                            session=session, name=name, vocabulary_runtime=vocabulary_collective,
+                            result_runtime=result_collective,
+                            local_logits=None if scratch.local_logits is None else scratch.local_logits[:capacity],
+                            coordinator=coordinator, sampling_workspace=sampling_workspace)
+                        resume.functional(session=session)
+                        forward = speculation.resume(resume) if enabled else resume
+                        add(name, forward, "resume", capacity, 1, forward_fields, enabled=enabled)
+                        owners.append(resume)
+                    for mode in maintenance_modes:
                         maintenance = PreparedMaintenance(mode, requests, state, transfer, completion, frame, sequence,
                             admission_buffers=admission, forward_inputs=inputs,
                             qsa_states=tuple(value for index, value in cache.items() if index < 48), capacity=capacity,
@@ -699,8 +844,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                             fields += ("page_tables", *(("draft_page_tables",) if enabled and has_mtp else ()))
                         add(f"{mode}{capacity}" + suffix, maintenance, mode, capacity, 1, fields, enabled=enabled)
                         owners.append(maintenance)
-        if speculation is not None:
-            speculation.release_examples()
+        if study_owners:
+            from ignition.bench.study import SpeculationStudy
+
+            studies = {width: SpeculationStudy(owner, width) for width, owner in study_owners.items()}
+            for owner in study_owners.values():
+                decoders.extend(owner.decoders)
+        for owner in (() if speculation is None else (speculation,)) + tuple(study_owners.values()):
+            owner.release_examples()
         if config.mixed_shapes and speculation is None:
             mixed_owner.scratch = mixed_owner.sampling_workspace = None
         session.register_scratch(workspaces)
@@ -735,6 +886,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 decoder.qsa_states = pages
             if speculation is not None:
                 speculation.rebind_pages_for_preparation(pages)
+            for owner in study_owners.values():
+                owner.rebind_pages_for_preparation(pages)
 
         if compile_decoder:
             from b12x._lib.compile_plan import compile_only_launches
@@ -765,7 +918,24 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 state.memory_capacity[1] = page_capacity
 
         capture_catalog(compile_decoder=compile_decoder, materialize=materialize_cache)
+        for study in studies.values():
+            study.capture(session=session, device=device, stream=stream, pool=graph_pool,
+                compile_decoder=compile_decoder, progress=progress, cache_root=config.kernel_cache,
+                retain_graphs=config.retain_graphs, materialize=state.reset_for_preparation,
+                warmup_storage=core_storage)
+        if config.benchmark_selection is not None:
+            from ignition.bench.observations import capture_observers
+
+            selected = {name: function for name, function in functions.items()
+                        if signatures[name].kind in ("prefill", "terminal_prefill", "speculative")}
+            observers = capture_observers(selected, signatures, session=session, device=device,
+                stream=stream, pool=graph_pool, compile_decoder=compile_decoder,
+                progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+                materialize=state.reset_for_preparation, warmup_storage=core_storage)
         session.freeze()
+        if config.benchmark_selection is not None:
+            state.reset_for_preparation()
+            torch.cuda.synchronize(device)
         free, total = device_memory_info(device)
         memory = {"weights_bytes": weights.allocated_bytes, "ngram_request_bytes": table.mailbox.host_view.nbytes,
             "hybrid_state_bytes": state.backing.nbytes, "state_rows": state_rows,
@@ -776,26 +946,30 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             "free_device_bytes": free, "total_device_bytes": total,
             "allocated_bytes": torch.cuda.memory_allocated(device), "reserved_bytes": torch.cuda.memory_reserved(device),
             "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": workspaces.nbytes, "graphs": len(graphs), "tuning": tuning,
-            "prefill_chunk_size": config.prefill_chunk_size, "prefill_capacities": config.prefill_capacities,
+            "prefill_chunk_size": config.prefill_chunk_size, "prefill_capacities": prefill_sizes,
             "mixed_shapes": config.mixed_shapes,
             "mixed_prefill": config.mixed_prefill,
             "compiled_decoder": compile_decoder, "rank": rank, "world_size": shard.world_size,
             "shard_hyperconnections": config.shard_hyperconnections,
-                   "force_moe_decode_a16": config.force_moe_decode_a16}
+            "force_moe_decode_a16": config.force_moe_decode_a16,
+            "expert_scale_compression": config.expert_scale_compression}
         if scoring is not None:
             memory.update(scoring.memory_report())
         if speculation is not None:
             memory.update(mtp_weights_bytes=0 if mtp_weights is None else mtp_weights.allocated_bytes,
                 speculative_widths=config.speculative_widths,
-            speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
+                speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
                 speculative_shapes=config.speculative_shapes,
+                speculative_round_shapes=round_shapes,
+                speculative_graph_budget=config.speculative_graph_budget,
                 speculative_method=config.speculative_method,
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
                 speculative_fixed_width=config.speculative_fixed_width)
         hashes = {"tokenizer": ("tokenizer.json", FRONTEND_SHA256["tokenizer.json"])}
+        active_cache = final_cache or cache
         cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
             tokens_per_record=4 if name == "compressed_k_cache" else 1)
-            for layer, value in (final_cache or cache).items()
+            for layer, value in active_cache.items()
             for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
         buffers["request_pending_token"] = requests.pending_token
         server_config = {"model_id": MODEL_ID, "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config),
@@ -809,26 +983,40 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         server_config["assets"]["chat_template"] = annotated_template_asset(
             (manifest.snapshot / "chat_template.jinja").read_bytes(),
             Path(__file__).with_name("assets") / "chat_template.patch.json")
-        if speculation is not None:
+        if speculation is not None and round_shapes:
             server_config.update(speculative_widths=config.speculative_widths,
-            speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
+                speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
                 speculative_fixed_width=config.speculative_fixed_width)
+        bench_state = (
+            _benchmark_state(buffers, state, active_cache, requests, speculation, study_owners, pages=page_capacity)
+            if config.benchmark_selection is not None
+            else None
+        )
         resources = (scoring, weights, table, session, state, requests, inputs, workspaces, rotary,
             cache, final_cache, admission, transfer, features, vision_inputs,
-            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator)
+            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation,
+            study_owners, studies, observers, mtp_weights, draft_weights, draft_head, draft_config,
+            collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective,
+            shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator)
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
         from .export import disposable_ranges
 
         export_zero_ranges = disposable_ranges(cache=final_cache)
-        return PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head}, components={
-        'tree.model.language_model.embed_tokens': 'embedding',
-        'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
-        'tree.lm_head': 'head',
-        'vision': 'vision',
-        'mtp': 'mtp',
-        'draft': 'draft',
-        'draft_head': 'head',
-    }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+        prepared = PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head}, components={
+            'tree.model.language_model.embed_tokens': 'embedding',
+            'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
+            'tree.lm_head': 'head',
+            'vision': 'vision',
+            'mtp': 'mtp',
+            'draft': 'draft',
+            'draft_head': 'head',
+        }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+            benchmark_state=bench_state, benchmark_pool=state if bench_state is not None else None,
+            benchmark_requests=requests if bench_state is not None else None,
+            benchmark_observers=None if observers is None else observers.observers,
+            benchmark_rounds=None if bench_state is None else {name: function for name, function in functions.items()
+                if signatures[name].kind == "speculative"},
+            graph_resources=(() if observers is None else (observers,)),
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values())),
             export_events=table.events(), core_data=table if rank == 0 else None,
@@ -837,10 +1025,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                              *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
                                     if runtime is not None and runtime is not collective),
                              *((vocabulary_collective, collective) if collective is not None else ())))
+        if studies:
+            from ignition.bench.study import StudyModel
+
+            return StudyModel(prepared, studies)
+        return prepared
     except BaseException:
         torch.cuda.synchronize(device)
         for graph in graphs.values():
             graph.reset()
+        for study in studies.values():
+            study.close()
+        if observers is not None:
+            observers.close()
         session.close()
         table.close()
         raise

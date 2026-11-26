@@ -135,7 +135,7 @@ class PreparedPrefillAbsorption:
         self.mtp.release_outputs()
         return self
 
-    def __call__(self):
+    def _run(self, *, observe=False):
         o, decoder = self.owner, self.decoder
         slots = o.inputs.row_slot_ids[:1]
         safe = slots.long().clamp(0, o.requests.capacity - 1)
@@ -150,6 +150,21 @@ class PreparedPrefillAbsorption:
         runtime.injection_errors = errors
         _, _, auxiliary, _ = decoder(runtime)
         self.finish_runtime(o.inputs, runtime, auxiliary.residual, before, previous, previous_rope)
+        if observe:
+            state = decoder.state
+            return {
+                "target.live_counts": torch.cat((runtime.gdn.num_tokens, runtime.gdn.num_seqs)),
+                "target.starts": runtime.values["positions"],
+                "target.lengths": state.inputs.query_lengths[:state.rows],
+                "target.query_start_loc": runtime.gdn.query_start_loc,
+            }
+
+    def __call__(self):
+        self._run()
+
+    def observe(self):
+        """Execute the prefill forward and return target metadata for benchmark observers."""
+        return self._run(observe=True)
 
     def finish_runtime(self, inputs, runtime, residual, before, previous, previous_rope):
         o = self.owner

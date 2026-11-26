@@ -20,7 +20,11 @@ def test_preparation_pages_cover_prefill_and_partial_verification_pages(concurre
         PreparationConfig().parameters,
         max_concurrency=concurrency,
         prefill_chunk=prefill,
-        speculation=replace(RECIPE.speculation, draft_tokens=width - 1),
+        speculation=replace(
+            RECIPE.speculation,
+            draft_tokens=width - 1,
+            graph_budget=None if width == 1 else RECIPE.speculation.graph_budget,
+        ),
     )
     config = PreparationConfig(parameters=params)
     # A row beginning at the last token of a page needs a second page for wider verification.

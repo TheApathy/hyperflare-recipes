@@ -135,11 +135,15 @@ class _ReferenceProjection(torch.nn.Module):
 
 
 def _reference_precision(module, prepared):
-    for packed, names in (
-        ("in_proj_qkvz", ("in_proj_qkv", "in_proj_z")),
-        ("in_proj_ba", ("in_proj_b", "in_proj_a")),
-        ("out_proj", ("out_proj",)),
-    ):
+    groups = (
+        (("in_proj_qkvzba", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),)
+        if "in_proj_qkvzba" in prepared.projections
+        else (
+            ("in_proj_qkvz", ("in_proj_qkv", "in_proj_z")),
+            ("in_proj_ba", ("in_proj_b", "in_proj_a")),
+        )
+    ) + (("out_proj", ("out_proj",)),)
+    for packed, names in groups:
         mode = prepared.projections[packed].plan.selection.config.mode
         for name in names:
             module.get_submodule(name).activation_mode = mode
@@ -302,9 +306,10 @@ def test_actual_checkpoint_prefill_decode_continuation_graphs(
         DeltaMetadata.allocate(3, device),
         DeltaMetadata.allocate(3, device),
     )
+    pack_ba = "in_proj_qkvzba" in projections
     prefill_scratch, decode_scratch = (
-        GDNScratch.allocate(max(initial_tokens + 1, 32), device),
-        GDNScratch.allocate(3, device),
+        GDNScratch.allocate(max(initial_tokens + 1, 32), device, pack_ba=pack_ba),
+        GDNScratch.allocate(3, device, pack_ba=pack_ba),
     )
     prefill_input = torch.zeros(
         (prefill_scratch.output.shape[0], 2560), dtype=torch.bfloat16, device=device
@@ -472,7 +477,7 @@ def test_actual_checkpoint_decode_accepts_selected_speculative_state(
     device = torch.device("cuda", 0)
     state = GDNState.allocate(5, device, speculative_tokens=2)
     metadata = DeltaMetadata.allocate(1, device, verification_columns=3)
-    scratch = GDNScratch.allocate(3, device)
+    scratch = GDNScratch.allocate(3, device, pack_ba="in_proj_qkvzba" in projections)
     inputs = torch.zeros((3, 2560), dtype=torch.bfloat16, device=device)
     source = (
         torch.randn((4, 2560), generator=torch.Generator().manual_seed(192)) * 0.1

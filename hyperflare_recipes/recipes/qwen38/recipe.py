@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 
@@ -34,6 +34,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
@@ -61,6 +62,7 @@ class Qwen38Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
@@ -106,6 +108,37 @@ class Qwen38Parameters(RecipeParameters):
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
 
+    def validate_for_benchmark(self, settings, context: ParameterContext) -> None:
+        super().validate_for_benchmark(settings, context)
+        method = "mtp" if self.speculation is None or self.speculation.method is None else self.speculation.method
+        if not settings.prefill:
+            if self.speculation is None or method != "dflash2":
+                raise UsageError("qwen3.8-flash round and study benchmarks require --speculative-method dflash2")
+            widths = settings.study_widths or (settings.width,)
+            if any(width > 8 for width in widths):
+                raise UsageError("qwen3.8-flash supports verification width 8")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            self.expert_scale_compression.encoding == "csf"
+            and context.recipe is not None
+            and context.checkpoint is not None
+            and context.checkpoint.expansion_bytes > 0
+            and context.world_size is not None
+            and not any(gpu.capability == (10, 3) for gpu in context.gpus)
+        ):
+            compressed_device = context.checkpoint.scale_compressed_device_bytes.get("csf")
+            if compressed_device is not None:
+                spec = None if context.root is None else context.root.speculation
+                return context.recipe.base_weights_bytes(
+                    context.checkpoint,
+                    context.world_size,
+                    spec,
+                    device_bytes=compressed_device - context.checkpoint.expansion_bytes,
+                )
+        return weights_bytes
+
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False, core_storage=None,
             ranks=None):
@@ -126,12 +159,17 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             REPOSITORY, revision=REVISION, cache_dir=plan.hub_cache,
             allow_patterns=("config.json", "model.safetensors"),
         ))
+    selection = plan.benchmark_selection
+    kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    if selection is not None:
+        kwargs["parameters"] = replace(kwargs["parameters"], max_concurrency=selection.max_batch)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
-        ),
+        **kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
+        benchmark_selection=selection,
         draft_snapshot=draft_snapshot,
     )
     if plan.world_size == 1:
@@ -169,8 +207,10 @@ RECIPE = Recipe(
             # The MTP module's tensors.
             draft_bytes=1_596_720_640,
             # Routed-expert block scales expand at load from 4,156,604,564 CSF bytes to
-            # 48 layers x 512 experts x 307,200 bytes.
+            # 48 layers x 512 experts x 307,200 bytes when native scales are selected.
             expansion_bytes=3_393_142_636,
+            # Keeping checkpoint CSF scales compressed avoids expanding them at load.
+            scale_compressed_device_bytes={"csf": 73_529_505_900},
         ),
     ),
     context=262144,
@@ -183,6 +223,8 @@ RECIPE = Recipe(
             draft_tokens=5,
             max_draft_tokens=7,
             token_capacity=128,
+            packed_verification=True,
+            graph_budget=64,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
@@ -191,6 +233,8 @@ RECIPE = Recipe(
         mixed_prefill=MixedPrefillParameters(),
     ),
     verification_rows=0,
+    benchmark_world_sizes=(1,),
+    speculation_study=True,
     ranks=MappingProxyType({
         1: _costs(122_014_720, 69_632, _GRAPH_BYTES[1], speculating=True),
         2: _costs(61_246_464, 36_864, _GRAPH_BYTES[2], speculating=True),

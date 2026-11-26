@@ -11,11 +11,12 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from b12x.attention import paged_kv_write, qsa
+from b12x.attention import qsa
 from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.head_norm_rope import qk_head_norm_mrope
+from hyperflare_recipes.components.head_gate import PreparedHeadGate
+from hyperflare_recipes.components.head_norm_rope import qk_head_norm_rope_kv_write
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
@@ -284,11 +285,23 @@ class PreparedAttention:
             return QuantizedProjection(source, weight, output, session=session,
                                        name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace)
 
-        for key, output in (("qkv_proj", scratch.projected_qkv),
-                            ("indexer.index_qk_proj", scratch.projected_index)):
-            self.projections[key] = projection(source, weights[key], output, key)
+        self.deinterleaved_qg = "qgkv_proj" in weights
+        qkv_weight = weights["qgkv_proj"] if self.deinterleaved_qg else weights["qkv_proj"]
+        self.projections["qkv_proj"] = projection(source, qkv_weight, scratch.projected_qkv, "qkv_proj")
+        self.projections["indexer.index_qk_proj"] = projection(
+            source, weights["indexer.index_qk_proj"], scratch.projected_index, "indexer.index_qk_proj"
+        )
+        self.output_gate = None
         if not cache_only:
             self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
+            if self.deinterleaved_qg:
+                q_half = self.q_heads * 256
+                self.output_gate = PreparedHeadGate(
+                    scratch.attended.view(self.tokens, q_half, 1),
+                    scratch.projected_qkv[:, q_half:2 * q_half],
+                    session=session,
+                    name=f"{name}.output_gate",
+                )
         self.index_query = scratch.projected_index[:, :512].view(self.tokens, 4, 128)
         self.index_key = scratch.projected_index[:, 512:]
         self.binding_kwargs = {
@@ -324,16 +337,6 @@ class PreparedAttention:
             self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
 
         register_finalizer(session, refresh, workspace=workspace)
-        self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
-            num_kv_heads=self.kv_heads, head_dim_k=256, head_dim_v=256, page_size=page_size,
-            kv_dtype=state.main_k_cache.dtype))
-        self.write_kwargs = {"key": scratch.key, "value": scratch.projected_v.view(self.tokens, self.kv_heads, 256),
-                             "k_cache": state.main_k_cache, "v_cache": state.main_v_cache,
-                             "slot_mapping": metadata.slot_mapping,
-                             "k_scale": self.binding_kwargs["k_descale"],
-                             "v_scale": self.binding_kwargs["v_descale"]}
-        declare(session, (self.writer.request(name=f"{name}.kv_write", prepare_call=lambda materialized:
-            PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
                       and workspace is projection_workspace
                       and all(isinstance(self.projections[key], QuantizedProjection)
@@ -401,13 +404,14 @@ class PreparedAttention:
         self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
         if self.sharded is not None:
             self.sharded.rebind_pages_for_preparation(state)
-        self.write_kwargs.update(k_cache=state.main_k_cache, v_cache=state.main_v_cache)
         self.state = state
 
     def functional(self, *, session):
         self.functional_qsa = None if self.sharded is not None else FunctionalQSA(self)
         for projection in self.projections.values():
             projection.functional(session=session)
+        if self.output_gate is not None:
+            self.output_gate.functional(session=session)
         if self.parallel_projections is not None:
             self.parallel_projections.functional(session=session)
         if self.concurrent is not None:
@@ -425,26 +429,63 @@ class PreparedAttention:
             if name not in ("main_block_table", "compressed_block_table", "raw_state_slot_ids",
                             "output", "selected_positions")}
         self.scratch = self.metadata = self.index_query = self.index_key = None
-        self.binding = self.binding_kwargs = self.write_kwargs = self.workspace = None
+        self.binding = self.binding_kwargs = self.workspace = None
 
-    def _prepare_qkv_runtime(self, projected_qkv: torch.Tensor, metadata):
+    def _prepare_qkv_and_write_kv_runtime(self, projected_qkv: torch.Tensor, metadata):
         q_width = self.q_heads * 512
         kv_width = self.kv_heads * 256
-        gate = projected_qkv[:, :q_width].view(self.tokens, self.q_heads, 512)[..., 256:]
+        key = projected_qkv[:, q_width:q_width + kv_width].view(self.tokens, self.kv_heads, 256)
         value = projected_qkv[:, q_width + kv_width:].view(self.tokens, self.kv_heads, 256)
-        query, key = qk_head_norm_mrope(
-            projected_qkv,
+        cosine, sine = self.rotary.gather(metadata.rope_positions)
+        if self.cache_only:
+            qk_head_norm_rope_kv_write(
+                None,
+                key,
+                value,
+                None,
+                self.module.k_norm.weight,
+                cosine,
+                sine,
+                metadata.slot_mapping,
+                None,
+                self.state.main_k_cache,
+                self.state.main_v_cache,
+                eps=self.module.k_norm.eps,
+                zero_centered=self._qk_norm_zero_centered,
+            )
+            query = torch.empty((self.tokens, self.q_heads, 256), dtype=projected_qkv.dtype, device=projected_qkv.device)
+            return query, None
+        if self.deinterleaved_qg:
+            q_half = self.q_heads * 256
+            q_src = projected_qkv[:, :q_half].view(self.tokens, self.q_heads, 256)
+            gate = projected_qkv[:, q_half:q_width]
+        else:
+            qg = projected_qkv[:, :q_width].view(self.tokens, self.q_heads, 512)
+            q_src = qg[..., :256]
+            gate = qg[..., 256:]
+        query = torch.empty((self.tokens, self.q_heads, 256), dtype=projected_qkv.dtype, device=projected_qkv.device)
+        qk_head_norm_rope_kv_write(
+            q_src,
+            key,
+            value,
             self.module.q_norm.weight,
             self.module.k_norm.weight,
-            metadata.rope_positions,
-            self.rotary.cos,
-            self.rotary.sin,
-            q_heads=self.q_heads,
-            kv_heads=self.kv_heads,
+            cosine,
+            sine,
+            metadata.slot_mapping,
+            query,
+            self.state.main_k_cache,
+            self.state.main_v_cache,
             eps=self.module.q_norm.eps,
             zero_centered=self._qk_norm_zero_centered,
         )
-        return query, gate, key, value
+        return query, gate
+
+    def _apply_output_gate_runtime(self, attended: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if self.output_gate is not None:
+            self.output_gate(attended.view(self.tokens, self.q_heads * 256, 1), gate)
+            return attended.flatten(1)
+        return attended.flatten(1) * torch.sigmoid(gate.reshape(self.tokens, self.q_heads * 256))
 
     def pre_gather_runtime(self, source: torch.Tensor, metadata) -> RowGatherStage:
         """Run local QKV/index projections, KV/compressed cache updates, and row-split selection."""
@@ -452,10 +493,7 @@ class PreparedAttention:
             raise ValueError("pre_gather_runtime requires non-cache-only row-split QSA")
         projected_index = self.projections["indexer.index_qk_proj"](source)
         projected_qkv = self.projections["qkv_proj"](source)
-        query, gate, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
-            k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
+        query, gate = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
         attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
         selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
         bindings = {**self.constants, "main_block_table": metadata.main_block_table,
@@ -480,7 +518,7 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=stage.query,
                 selected=stage.bindings["selected_positions"], block_table=stage.metadata.main_block_table,
                 requests=stage.metadata.request_ids, positions=stage.metadata.query_positions)
-        gated = attended.flatten(1) * torch.sigmoid(stage.gate.reshape(self.tokens, self.q_heads * 256))
+        gated = self._apply_output_gate_runtime(attended, stage.gate)
         output = self.projections["o_proj"](gated)
         output.masked_fill_((stage.metadata.request_ids < 0)[:, None], 0)
         return output
@@ -508,10 +546,7 @@ class PreparedAttention:
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
-        query, gate, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
-            k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
+        query, gate = self._prepare_qkv_and_write_kv_runtime(projected_qkv, metadata)
         if pending_sharded is not None:
             attended, selected = self.sharded.finish_group_selection(
                 pending_sharded, query, metadata, self.workspace_bytes,
@@ -540,7 +575,7 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,
                 requests=metadata.request_ids, positions=metadata.query_positions)
-        gated = attended.flatten(1) * torch.sigmoid(gate.reshape(self.tokens, self.q_heads * 256))
+        gated = self._apply_output_gate_runtime(attended, gate)
         output = self.projections["o_proj"](gated)
         output.masked_fill_((metadata.request_ids < 0)[:, None], 0)
         return output

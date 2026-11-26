@@ -344,7 +344,7 @@ def test_actual_checkpoint_gdn_and_ple_convolution_use_shared_strided_slots():
         mode: torch.zeros_like(value) for mode, value in conv_inputs.items()
     }
     scratch = {
-        mode: GDNScratch.allocate(value.shape[0], device)
+        mode: GDNScratch.allocate(value.shape[0], device, pack_ba="in_proj_qkvzba" in projections)
         for mode, value in inputs.items()
     }
     metadata = {mode: DeltaMetadata.allocate(1, device) for mode in inputs}
