@@ -182,6 +182,20 @@ def test_prepared_attention_validates_qk_norms(monkeypatch):
     op_torch = build(torch.nn.RMSNorm(256, eps=1e-6), torch.nn.RMSNorm(256, eps=1e-6))
     assert op_torch._qk_norm_zero_centered is False
 
+    captured_caps = []
+    monkeypatch.setattr(
+        attention_mod.qsa,
+        "Caps",
+        lambda **kwargs: (captured_caps.append(kwargs) or SimpleNamespace(**kwargs)),
+    )
+    session.deterministic_output = False
+    build(torch.nn.RMSNorm(256, eps=1e-6), torch.nn.RMSNorm(256, eps=1e-6))
+    assert captured_caps[-1]["attention_splits"] == 0
+    session.deterministic_output = True
+    build(torch.nn.RMSNorm(256, eps=1e-6), torch.nn.RMSNorm(256, eps=1e-6))
+    assert captured_caps[-1]["attention_splits"] == 16
+    session.deterministic_output = False
+
     for bad_q, bad_k in (
         (torch.nn.RMSNorm(256), torch.nn.RMSNorm(256)),
         (torch.nn.RMSNorm(256, eps=-1e-6), torch.nn.RMSNorm(256, eps=-1e-6)),
