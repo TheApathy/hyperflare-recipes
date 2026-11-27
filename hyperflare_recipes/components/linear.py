@@ -27,16 +27,21 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
                        bias=None):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
+    from .int8_projection import Int8Block32Projection, Int8Block32Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
     from .weights import GroupedLinearWeights
 
-    if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight)):
-        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
+    if bias is not None and isinstance(
+        weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight, Int8Block32Weight)
+    ):
+        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, tensor-FP8, or INT8 block-32 projections")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
                                        activation_mode=activation_mode, staging=staging)
     if isinstance(weight, torch.Tensor):
         return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias)
+    if isinstance(weight, Int8Block32Weight):
+        return Int8Block32Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, BlockFP8Weight):
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):

@@ -152,6 +152,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_body_quantization
 
     @property
+    def lm_head_quantization(self) -> str | None:
+        return self.parameters.lm_head_quantization
+
+    @property
+    def deterministic(self) -> bool:
+        return self.parameters.deterministic
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -179,6 +187,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("draft head quantization must be nvfp4 or mxfp8")
         if self.draft_body_quantization not in (None, "nvfp4"):
             raise ValueError("draft body quantization must be nvfp4")
+        if self.lm_head_quantization not in (None, "int8-block32"):
+            raise ValueError("LM head quantization must be int8-block32")
+        if self.lm_head_quantization is not None and self.prompt_logprobs:
+            raise ValueError("--lm-head-quantization cannot accompany --prompt-logprobs")
         if (
             self.online_mxfp8
             or self.draft_head_quantization is not None
@@ -396,6 +408,10 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
             expert_scale_compression=config.expert_scale_compression)
         if config.language_model_only:
             value["language_model_only"] = True
+        if config.lm_head_quantization is not None:
+            value["lm_head_quantization"] = config.lm_head_quantization
+        if config.deterministic:
+            value["deterministic"] = True
         value["draft"] = None
         if config.mtp:
             inherited_draft_body = "mxfp8" if config.online_mxfp8 else None
@@ -554,6 +570,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
             converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
             draft_head = converters[config.draft_head_quantization](head)
+    if config.lm_head_quantization == "int8-block32":
+        from hyperflare_recipes.components.int8_projection import int8_block32_lm_head
+
+        head = weights.tree.lm_head.weight
+        if head.dtype != torch.bfloat16:
+            raise ValueError("INT8 block-32 LM head conversion requires BF16 checkpoint vocabulary weights")
+        weights.tree.lm_head.weight = int8_block32_lm_head(head)
+        del head
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
     sample_rows = config.decode_samples if config.mtp else config.request_capacity
@@ -631,7 +655,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     draft_headers = _draft_headers_sha256(config.draft_snapshot) if has_dflash else None
     session = preparation_session(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
-        native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
+        native_dense_activations=config.native_dense_activations, deterministic_output=config.deterministic,
+        lock_gpu_clocks=config.lock_gpu_clocks,
         device=device, checkpoint=REVISION, coordinator=coordinator,
         namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
                    "shard_hyperconnections": config.shard_hyperconnections,
@@ -642,6 +667,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    **({"draft_headers": draft_headers} if draft_headers is not None else {}),
                    **({"draft_body_quantization": config.draft_body_quantization}
                       if config.draft_body_quantization is not None else {}),
+                   **({"lm_head_quantization": config.lm_head_quantization}
+                      if config.lm_head_quantization is not None else {}),
+                   **({"deterministic": True} if config.deterministic else {}),
                    **({"language_model_only": True} if config.language_model_only else {})},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -1037,7 +1065,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             "compiled_decoder": compile_decoder, "rank": rank, "world_size": shard.world_size,
             "shard_hyperconnections": config.shard_hyperconnections,
             "force_moe_decode_a16": config.force_moe_decode_a16,
-            "expert_scale_compression": config.expert_scale_compression}
+            "expert_scale_compression": config.expert_scale_compression,
+            **({"lm_head_quantization": config.lm_head_quantization}
+               if config.lm_head_quantization is not None else {}),
+            **({"deterministic": True} if config.deterministic else {})}
         if scoring is not None:
             memory.update(scoring.memory_report())
         if speculation is not None:

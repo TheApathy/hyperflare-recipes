@@ -97,9 +97,34 @@ class Qwen38Parameters(RecipeParameters):
         default_label="pinned draft repository",
         help="local directory containing a DFlash2 draft checkpoint instead of downloading the pinned revision",
     )
+    lm_head_quantization: str | None = param(
+        None,
+        flag="--lm-head-quantization",
+        choices=("int8-block32",),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="BF16",
+        help="quantize the target BF16 LM head to 8.50 bpw INT8 with per-32 BF16 scales (~44.7 dB SQNR, "
+             "D_KL ~ 6e-8) on SM120/121 GPUs to cut head bandwidth and save ~568 MiB",
+        status_label=lambda v: "INT8 block-32 LM head" if v == "int8-block32" else None,
+    )
+    deterministic: bool = param(
+        False,
+        flag="--deterministic",
+        group="advanced options",
+        boolean_optional=True,
+        scope=ParameterScope.DEPLOYMENT,
+        help="use deterministic fixed-order FP32 MoE top-k reductions instead of BF16 atomic fused sums",
+        status_label=lambda v: "deterministic MoE reductions" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.lm_head_quantization is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--lm-head-quantization int8-block32 requires SM120/121 GPUs")
+            if self.prompt_logprobs is not None and self.prompt_logprobs.enabled:
+                raise UsageError("--lm-head-quantization int8-block32 cannot accompany --prompt-logprobs")
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -164,6 +189,9 @@ class Qwen38Parameters(RecipeParameters):
             and context.world_size is not None
         ):
             weights_bytes -= (WEIGHT_BYTES - NVFP4_WEIGHT_BYTES) // context.world_size
+        if self.lm_head_quantization == "int8-block32" and context.world_size is not None:
+            # BF16 [248320, 2560] (1,271,398,400 B) -> INT8 + per-32 BF16 scales (675,430,400 B).
+            weights_bytes -= 595_968_000 // context.world_size
         return weights_bytes
 
 

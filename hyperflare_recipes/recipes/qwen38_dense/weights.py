@@ -96,7 +96,8 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, progress=None, mtp=False, draft_snapshot=None,
-             online_mxfp8=False, draft_head_quantization=None, draft_body_quantization=None, vision=False):
+             online_mxfp8=False, draft_head_quantization=None, draft_body_quantization=None,
+             lm_head_quantization=None, vision=False):
         from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
 
         config = ModelConfig.load(manifest.snapshot, vision=vision)
@@ -274,5 +275,11 @@ class ModelWeights:
                     raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
                 converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
                 draft_head = converters[draft_head_quantization](head)
+        if lm_head_quantization == "int8-block32":
+            from hyperflare_recipes.components.int8_projection import int8_block32_lm_head
+
+            if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
+                raise ValueError("INT8 block-32 LM head conversion requires BF16 checkpoint vocabulary weights")
+            head = int8_block32_lm_head(head)
         return cls(config, tree, projections, head, allocated_tensor_bytes(device) - before,
                    draft=draft, draft_head=draft_head, vision=vision_weights)

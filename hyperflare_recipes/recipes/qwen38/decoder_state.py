@@ -432,7 +432,12 @@ class PreparedResume:
             (rows, 1, 1))
         self.sample_hidden = sample_hidden
         if vocabulary_runtime is None:
-            self.projection = UnquantizedProjection(sample_hidden, lm_head_weight, logits, session=session, name=name)
+            from hyperflare_recipes.components.int8_projection import Int8Block32Projection, Int8Block32Weight
+
+            if isinstance(lm_head_weight, Int8Block32Weight):
+                self.projection = Int8Block32Projection(sample_hidden, lm_head_weight, logits, session=session, name=name)
+            else:
+                self.projection = UnquantizedProjection(sample_hidden, lm_head_weight, logits, session=session, name=name)
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 

@@ -656,8 +656,14 @@ class PreparedDecoder:
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
-            self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                scratch.logits, session=session, name=f"{name}.lm_head")
+            from hyperflare_recipes.components.int8_projection import Int8Block32Projection, Int8Block32Weight
+
+            if isinstance(weights.tree.lm_head.weight, Int8Block32Weight):
+                self.lm_head = Int8Block32Projection(scratch.sample_hidden, weights.tree.lm_head.weight,
+                    scratch.logits, session=session, name=f"{name}.lm_head")
+            else:
+                self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
+                    scratch.logits, session=session, name=f"{name}.lm_head")
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 

@@ -9,14 +9,18 @@ from ignition.preparation.tuning import RecordedPreparationSession
 
 def preparation_session(*, device, checkpoint, namespace=None, coordinator=None, headroom_bytes=0,
                         benchmark_storage=None, compile_workers=None, tuning_replica=None, autotune_effort="default",
-                        native_dense_activations=False, lock_gpu_clocks=False):
+                        native_dense_activations=False, deterministic_output=False, lock_gpu_clocks=False):
+    policy = "qsa16-gdn-auto-dense-mxfp8-auto-vision-nvfp4-a16-moe-a4-route-fp32"
+    if deterministic_output:
+        policy = f"{policy}-deterministic"
     return RecordedPreparationSession(
         device=device, checkpoint=checkpoint, compile_workers=compile_workers, tuning_replica=tuning_replica,
-        autotune_effort=autotune_effort, lock_gpu_clocks=lock_gpu_clocks, native_dense_activations=native_dense_activations,
+        autotune_effort=autotune_effort, lock_gpu_clocks=lock_gpu_clocks,
+        native_dense_activations=native_dense_activations, deterministic_output=deterministic_output,
         namespace=namespace, coordinator=coordinator,
         headroom_bytes=headroom_bytes, benchmark_storage=benchmark_storage,
         workload_schema="qwen38-active-operators-v1",
-        numerical_policy="qsa16-gdn-auto-dense-mxfp8-auto-vision-nvfp4-a16-moe-a4-route-fp32",
+        numerical_policy=policy,
         search_limits={
             "bf16_projection": "all eligible b12x backends and rows_per_tile configurations",
             "mxfp8_projection": "BF16 or quantized activations with eligible b12x projection configurations",

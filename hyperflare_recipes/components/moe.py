@@ -272,6 +272,8 @@ class PreparedRoutedExperts:
                 has_image_mask=query.has_image_mask, has_valid_tokens=query.has_valid_tokens)
             self.route_inputs = dict(router_logits=router.logits,
                 selected_logits=router.scratch.selected_logits, **router.options)
+        if getattr(session, "deterministic_output", False):
+            routing = replace(routing or fused_moe.RoutingSpec(), deterministic_output=True)
         integrated_query = router.plan.query if self.route_inputs else None
         invocation = FrozenMapping({**precision, "tuning_route_pattern": TUNING_WORKLOAD_VERSION,
             "tuning_route_source": "b12x",

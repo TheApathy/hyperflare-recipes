@@ -11,11 +11,15 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
+from ignition.errors import UsageError
 from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -46,6 +50,32 @@ class Qwen38DenseParameters(RecipeParameters):
         draft_head_choices=("mxfp8", "nvfp4"),
         draft_body_choices=("mxfp8", "nvfp4"),
     )
+    lm_head_quantization: str | None = param(
+        None,
+        flag="--lm-head-quantization",
+        choices=("int8-block32",),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="BF16",
+        help="quantize the target BF16 LM head to 8.50 bpw INT8 with per-32 BF16 scales (~44.7 dB SQNR, "
+             "D_KL ~ 6e-8) on SM120/121 GPUs to cut head bandwidth and save ~1.11 GiB",
+        status_label=lambda v: "INT8 block-32 LM head" if v == "int8-block32" else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.lm_head_quantization is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--lm-head-quantization int8-block32 requires SM120/121 GPUs")
+            if self.prompt_logprobs is not None and self.prompt_logprobs.enabled:
+                raise UsageError("--lm-head-quantization int8-block32 cannot accompany --prompt-logprobs")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.lm_head_quantization == "int8-block32":
+            # BF16 [248320, 5120] (2,542,796,800 B) -> INT8 + per-32 BF16 scales (1,350,860,800 B).
+            weights_bytes -= 1_191_936_000
+        return weights_bytes
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
