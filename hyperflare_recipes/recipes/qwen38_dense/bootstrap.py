@@ -104,6 +104,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.lm_head_quantization
 
     @property
+    def deterministic(self) -> bool:
+        return bool(self.parameters.deterministic)
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -205,7 +209,7 @@ class PreparationConfig(BasePreparationConfig):
 
 def session_identity(*, config, headers, draft, draft_headers, draft_block_size, study_widths,
                      online_mxfp8, draft_head_quantization, draft_body_quantization=None,
-                     lm_head_quantization=None, vision=None):
+                     lm_head_quantization=None, deterministic=False, vision=None):
     """Tuning identity of one preparation.
 
     ``vision`` is the prepared image declaration, or ``None`` for a text-only
@@ -227,6 +231,7 @@ def session_identity(*, config, headers, draft, draft_headers, draft_block_size,
         **({} if effective_draft_body == inherited_draft_body
            else {"draft_body_quantization": effective_draft_body}),
         **({} if lm_head_quantization is None else {"lm_head_quantization": lm_head_quantization}),
+        **({} if not deterministic else {"deterministic": True}),
         **({} if vision is None else {"vision": vision}),
         "contract": ("qwen38-dense.graph-inputs.v1" if vision is None
                      else "qwen38-dense.graph-inputs.v2")}, sort_keys=True).encode()).hexdigest()
@@ -326,13 +331,16 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             draft_head_quantization=config.draft_head_quantization,
             draft_body_quantization=config.draft_body_quantization,
             lm_head_quantization=config.lm_head_quantization,
+            deterministic=config.deterministic,
             vision=(None if not patches else {"image_slots": config.image_concurrency,
                                               "patch_capacities": patches}))
+        numerical_policy = "default-deterministic" if config.deterministic else "default"
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
+            deterministic_output=config.deterministic,
             device=device, checkpoint=identity,
-            workload_schema="qwen38-dense", numerical_policy="default", coordinator=coordinator,
+            workload_schema="qwen38-dense", numerical_policy=numerical_policy, coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
         register_benchmark_state(session, pool.reserved_backing, storage=pool.reserved_backing,

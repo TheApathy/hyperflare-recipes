@@ -102,8 +102,10 @@ class TensorFP8Projection:
                 weight.packed.block_scale[:, :1].expand_as(weight.packed.block_scale),
             ))
         )
+        deterministic_output = bool(getattr(session, "deterministic_output", False))
         self.use_scaled_mm = (
-            rows >= _SCALED_MM_MIN_ROWS
+            not deterministic_output
+            and rows >= _SCALED_MM_MIN_ROWS
             and rows % 16 == 0
             and per_block_k_uniform
             and weight.packed.in_features == weight.packed.padded_in_features

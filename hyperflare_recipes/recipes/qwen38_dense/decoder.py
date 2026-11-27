@@ -200,6 +200,8 @@ def _post_attention_layernorm_nvfp4_spec(weights, index, source, session):
             or gate_up_weight.out_features % 8 != 0
             or sm103_projection.is_sm103(source.device)):
         return None
+    if getattr(session, "deterministic_output", False) and not getattr(session, "native_dense_activations", False):
+        return None
     if source.shape[0] < 128 and not getattr(session, "native_dense_activations", False):
         return None
     return gate_up_weight
@@ -292,8 +294,9 @@ class RecurrentAttention(torch.nn.Module):
         return self.operation(hidden_states, fp8_source=fp8_hidden_states, records=records, metadata=metadata)
 
 
-def _attention_query_dtype(source, metadata, mode, head_dim):
-    if (mode == "prefill" and source.shape[0] >= 128 and head_dim == 256
+def _attention_query_dtype(source, metadata, mode, head_dim, *, deterministic_output=False):
+    if (not deterministic_output
+            and mode == "prefill" and source.shape[0] >= 128 and head_dim == 256
             and metadata.page_table.shape[0] == 1
             and torch.cuda.get_device_capability(source.device) in ((12, 0), (12, 1))):
         return torch.float8_e4m3fn
@@ -381,7 +384,10 @@ class FullAttention(torch.nn.Module):
         if v_scale != 1.0:
             self._v_scale = persistent_copy(torch.tensor([v_scale], dtype=torch.float32, device=device))
             record_numeric_tensor(self._v_scale)
-        query_dtype = _attention_query_dtype(source, metadata, mode, self.dim)
+        query_dtype = _attention_query_dtype(
+            source, metadata, mode, self.dim,
+            deterministic_output=bool(getattr(session, "deterministic_output", False)),
+        )
         self.query_dtype = query_dtype
         def projection(field, inputs, output):
             weight = weights.projections[prefix + field]
@@ -561,7 +567,10 @@ class PreparedDecoder:
         def zeros(shape, dtype=None):
             dtype = source.dtype if dtype is None else dtype
             return torch.zeros(shape, dtype=dtype, device=source.device)
-        query_dtype = _attention_query_dtype(source, metadata, mode, config.text["head_dim"])
+        query_dtype = _attention_query_dtype(
+            source, metadata, mode, config.text["head_dim"],
+            deterministic_output=bool(getattr(session, "deterministic_output", False)),
+        )
         attention_buffers = {field: zeros((source.shape[0], width), query_dtype if field == "q" else None)
                              for field, width in (
             ("q", config.text["num_attention_heads"] * config.text["head_dim"]),

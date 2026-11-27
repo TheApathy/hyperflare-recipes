@@ -134,7 +134,50 @@ def test_text_only_contract_and_signatures_match_the_recorded_contract():
 def test_text_only_identity_matches_the_recorded_identity():
     identity = bootstrap.session_identity(**RECORDED_IDENTITY_INPUTS)
     assert identity == RECORDED_IDENTITY
+    assert bootstrap.session_identity(**RECORDED_IDENTITY_INPUTS, deterministic=False) == RECORDED_IDENTITY
+    # Enabling --deterministic isolates the tuning identity without changing default cache keys.
+    assert bootstrap.session_identity(**RECORDED_IDENTITY_INPUTS, deterministic=True) != RECORDED_IDENTITY
     # An image preparation declares the version-2 graph inputs and a distinct identity.
     image = dict(RECORDED_IDENTITY_INPUTS,
         vision={"image_slots": 4, "patch_capacities": [256]})
     assert bootstrap.session_identity(**image) != identity
+
+
+def test_qwen38_dense_deterministic_mode_disables_m_dependent_prefill_paths(monkeypatch):
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from hyperflare_recipes.recipes.qwen38_dense import decoder as dense_decoder
+    from hyperflare_recipes.recipes.qwen38_dense.recipe import Qwen38DenseParameters
+
+    params = Qwen38DenseParameters()
+    assert params.deterministic is False
+    cfg_default = bootstrap.PreparationConfig(parameters=params)
+    assert cfg_default.deterministic is False
+    cfg_det = bootstrap.PreparationConfig(parameters=replace(params, deterministic=True))
+    assert cfg_det.deterministic is True
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (12, 1))
+    meta = SimpleNamespace(page_table=torch.zeros((1, 4), dtype=torch.int32))
+    src128 = torch.zeros((128, 256), dtype=torch.bfloat16)
+    assert dense_decoder._attention_query_dtype(src128, meta, "prefill", 256) == torch.float8_e4m3fn
+    assert dense_decoder._attention_query_dtype(
+        src128, meta, "prefill", 256, deterministic_output=True
+    ) == torch.bfloat16
+
+    fake_weight = object.__new__(NVFP4LinearWeight)
+    object.__setattr__(fake_weight, "values", torch.zeros((512, 128), dtype=torch.uint8))
+    object.__setattr__(fake_weight, "activation_global_scale", torch.ones((1,), dtype=torch.float32))
+    object.__setattr__(fake_weight, "in_features", 256)
+    object.__setattr__(fake_weight, "out_features", 512)
+    weights = SimpleNamespace(projections={"layers.0.mlp.gate_up": fake_weight})
+    monkeypatch.setattr("hyperflare_recipes.components.sm103_projection.is_sm103", lambda _device: False)
+    assert dense_decoder._post_attention_layernorm_nvfp4_spec(
+        weights, 0, src128, SimpleNamespace(native_dense_activations=False, deterministic_output=False)
+    ) is fake_weight
+    assert dense_decoder._post_attention_layernorm_nvfp4_spec(
+        weights, 0, src128, SimpleNamespace(native_dense_activations=False, deterministic_output=True)
+    ) is None
+    assert dense_decoder._post_attention_layernorm_nvfp4_spec(
+        weights, 0, src128, SimpleNamespace(native_dense_activations=True, deterministic_output=True)
+    ) is fake_weight
