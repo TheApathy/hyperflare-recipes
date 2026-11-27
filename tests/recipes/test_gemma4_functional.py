@@ -186,3 +186,27 @@ def test_gemma4_moe_functional_layout_excludes_dead_and_producer_buffers():
     for dead in ("router_input", "router_logits", "partial_out", "reduced_out", "moe_input", "top_k_index", "top_k_weights"):
         assert dead not in moe.layout
         assert getattr(moe, dead) is None
+
+
+def test_gemma4_moe_direct_nvfp4_decode_functional_and_pickle():
+    import pickle
+    from hyperflare_recipes.recipes.gemma4.moe import PreparedMoE
+
+    moe = PreparedMoE.__new__(PreparedMoE)
+    moe.use_direct_nvfp4_decode = True
+    moe._direct_compiled = lambda *args: None
+    moe._direct_experts = "sentinel_experts"
+    for name in ("router_input", "router_logits", "partial_out", "reduced_out", "num_valid_tokens"):
+        setattr(moe, name, torch.zeros((2, 2), dtype=torch.bfloat16))
+    moe.router_proj = SimpleNamespace(functional=lambda *, session: None)
+    moe.reduce = SimpleNamespace(functional=lambda *, session: None)
+
+    moe.functional(session=None)
+    assert moe.layout == {}
+    assert moe.router_input is None
+    moe.router_proj = None
+    moe.reduce = None
+    restored = pickle.loads(pickle.dumps(moe))
+    assert restored.use_direct_nvfp4_decode is True
+    assert restored._direct_compiled is None
+    assert restored._direct_experts == "sentinel_experts"

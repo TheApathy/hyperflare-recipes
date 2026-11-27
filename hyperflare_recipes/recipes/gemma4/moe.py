@@ -20,6 +20,73 @@ BLOCK_M = 16
 BLOCK_N = 64
 BLOCK_K = 64
 
+NVFP4_GEGLU_DECODE_MAX_TOKENS = 16
+
+
+@torch.library.custom_op(
+    "flare::gemma4_nvfp4_geglu_decode_out", mutates_args=("intermediate", "output")
+)
+def _gemma4_nvfp4_geglu_decode_out(
+    source: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    gate_up_scale_2: torch.Tensor,
+    down_weight: torch.Tensor,
+    down_scale: torch.Tensor,
+    down_scale_2: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    num_valid_tokens: torch.Tensor,
+    intermediate: torch.Tensor,
+    output: torch.Tensor,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    tokens: int,
+) -> None:
+    from b12x.moe._shared.kernels.nvfp4_geglu_decode import compile_nvfp4_geglu_decode
+
+    runner = compile_nvfp4_geglu_decode(
+        source.device.index or 0, int(hidden), int(inter), int(top_k), int(tokens)
+    )
+    runner(
+        source,
+        gate_up_weight,
+        gate_up_scale,
+        gate_up_scale_2,
+        down_weight,
+        down_scale,
+        down_scale_2,
+        top_k_index,
+        top_k_weights,
+        num_valid_tokens,
+        intermediate,
+        output,
+        torch.cuda.current_stream(source.device),
+    )
+
+
+@_gemma4_nvfp4_geglu_decode_out.register_fake
+def _fake_gemma4_nvfp4_geglu_decode_out(
+    source,
+    gate_up_weight,
+    gate_up_scale,
+    gate_up_scale_2,
+    down_weight,
+    down_scale,
+    down_scale_2,
+    top_k_index,
+    top_k_weights,
+    num_valid_tokens,
+    intermediate,
+    output,
+    hidden,
+    inter,
+    top_k,
+    tokens,
+) -> None:
+    pass
+
 
 from hyperflare_recipes.components.bf16_experts import (
     _init_bins_kernel, _count_routes_kernel, _scan_experts_kernel, _scatter_routes_kernel,
@@ -358,6 +425,26 @@ class PreparedMoE:
             name=name + ".reduce",
         )
 
+        self.use_direct_nvfp4_decode = bool(
+            not is_bf16
+            and tokens <= NVFP4_GEGLU_DECODE_MAX_TOKENS
+            and self.hidden % 32 == 0
+            and self.inter % 32 == 0
+            and source.is_cuda
+            and torch.cuda.get_device_capability(source.device) in ((12, 0), (12, 1))
+        )
+        self._direct_experts = experts if self.use_direct_nvfp4_decode else None
+        self._direct_compiled = None
+        if self.use_direct_nvfp4_decode:
+            from b12x.moe._shared.kernels.nvfp4_geglu_decode import compile_nvfp4_geglu_decode
+
+            self._direct_compiled = compile_nvfp4_geglu_decode(
+                source.device.index or 0, self.hidden, self.inter, self.top_k, tokens
+            )
+            self.init_bins = self.count_routes = self.scan_experts = None
+            self.scatter_routes = self.stage1 = self.stage2 = None
+            return
+
         init_cap = max(max_padded_rows, max_tiles, self.num_experts)
         self.init_bins = prepare_triton(
             _init_bins_kernel,
@@ -497,6 +584,11 @@ class PreparedMoE:
                 **stage_opts,
             )
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["_direct_compiled"] = None
+        return state
+
     def functional(self, *, session):
         clear_names = (
             "router_input", "router_logits", "moe_input", "top_k_index", "top_k_weights",
@@ -504,6 +596,14 @@ class PreparedMoE:
             "sorted_pair_ids", "tile_expert_ids", "intermediate", "routed_out",
             "partial_out", "reduced_out",
         )
+        if getattr(self, "use_direct_nvfp4_decode", False):
+            self.layout = {}
+            self.router_proj.functional(session=session)
+            self.reduce.functional(session=session)
+            for name in (*clear_names, "num_valid_tokens"):
+                if hasattr(self, name):
+                    setattr(self, name, None)
+            return self
         # Only buffers written by Triton stages need per-call allocation; moe_input,
         # top_k_index, and top_k_weights come directly from their producers, and
         # router_input/router_logits/partial_out/reduced_out are unused at runtime.
@@ -527,6 +627,42 @@ class PreparedMoE:
         return self
 
     def __call__(self, residual, *, num_valid_tokens):
+        if getattr(self, "use_direct_nvfp4_decode", False):
+            r_in = rms_norm_no_scale(residual, self.eps) * self.router_scale * self.root_scale
+            logits = self.router_proj(r_in)
+            probs = torch.softmax(logits.float(), dim=-1)
+            weights, indices = torch.topk(probs, k=self.top_k, dim=-1)
+            weights = weights / weights.sum(dim=-1, keepdim=True)
+            weights = weights * self.per_expert_scale[indices]
+            moe_input = rms_norm(residual, self.pre_norm, self.eps).contiguous()
+            tokens = residual.shape[0]
+            intermediate = torch.empty(
+                (tokens * self.top_k, self.inter), dtype=torch.bfloat16, device=residual.device
+            )
+            partial = torch.empty(
+                (tokens, self.hidden), dtype=torch.bfloat16, device=residual.device
+            )
+            experts = self._direct_experts
+            _gemma4_nvfp4_geglu_decode_out(
+                moe_input,
+                experts.gate_up_weight,
+                experts.gate_up_scale,
+                experts.gate_up_scale_2,
+                experts.down_weight,
+                experts.down_scale,
+                experts.down_scale_2,
+                indices.reshape(-1).to(torch.int32).contiguous(),
+                weights.reshape(-1).to(torch.float32).contiguous(),
+                num_valid_tokens.to(torch.int32).contiguous(),
+                intermediate,
+                partial,
+                self.hidden,
+                self.inter,
+                self.top_k,
+                tokens,
+            )
+            return rms_norm(self.reduce(partial), self.post_norm, self.eps)
+
         from ignition.preparation.triton import launch_triton
 
         scratch = {name: torch.empty(shape, dtype=dtype, device=residual.device)
