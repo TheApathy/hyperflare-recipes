@@ -16,7 +16,7 @@ from ignition.preparation.triton import launch_triton, warmup_triton
 from b12x.gemm.blockscaled._quantize import _scale_offset
 
 
-def _prepare_scale_tensor(scale, device, *, name):
+def _prepare_scale_tensor(scale, device, *, name, allow_unit_none=True):
     if scale is None:
         return None
     if isinstance(scale, torch.Tensor):
@@ -26,7 +26,7 @@ def _prepare_scale_tensor(scale, device, *, name):
         return scale.reshape(1)
     if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
         raise ValueError(f"{name} must be a positive finite float or 1-element FP32 tensor")
-    if float(scale) == 1.0:
+    if allow_unit_none and float(scale) == 1.0:
         return None
     tensor = persistent_copy(torch.tensor([float(scale)], dtype=torch.float32, device=device))
     record_numeric_tensor(tensor)
@@ -112,6 +112,48 @@ def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, G
     tl.store(ScaleMma + _scale_offset(row, group, groups), byte, group < groups)
 
 
+@triton.jit
+def _gated_rms_norm_tensor_fp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, GateScale,
+                               Fp8Output, Fp8Scale,
+                               EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr,
+                               HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr,
+                               BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
+                               NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr,
+                               HAS_GATE_SCALE: tl.constexpr = False,
+                               WRITE_BF16: tl.constexpr = False):
+    row = tl.program_id(0)
+    head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)[:, None]
+    column = tl.arange(0, DIM)[None, :]
+    mask = head < HEADS
+    offset = row * (HEADS * DIM) + head * DIM + column
+    hidden = tl.load(Hidden + offset, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(Gate + row.to(tl.int64) * gate_row_stride + head * DIM + column, mask=mask, other=0.0).to(tl.float32)
+    if HAS_GATE_SCALE:
+        gate = gate * tl.load(GateScale)
+    gate = gate * tl.sigmoid(gate) if SILU_GATE else tl.sigmoid(gate)
+    if not NORM_BEFORE_GATE:
+        hidden = hidden * gate
+    weight = tl.load(Weight + (head * DIM if WEIGHT_PER_HEAD else 0) + column, mask=mask, other=0).to(tl.float32)
+    variance = tl.sum(hidden * hidden, axis=1)[:, None] / DIM
+    hidden = hidden * tl.rsqrt(variance + EPS)
+    if ROUND_NORMALIZED:
+        hidden = hidden.to(tl.bfloat16)
+        if BF16_WEIGHT:
+            hidden = (hidden * weight).to(tl.bfloat16).to(tl.float32)
+        else:
+            hidden = weight * hidden.to(tl.float32)
+    else:
+        hidden = weight * hidden
+    gated = hidden * gate if NORM_BEFORE_GATE else hidden
+    live = row < tl.load(Live)
+    value = tl.where(live, gated, 0.0).to(tl.bfloat16)
+    if WRITE_BF16:
+        tl.store(Output + offset, value, mask=mask)
+    scale = tl.load(Fp8Scale)
+    quantized = tl.minimum(tl.maximum(tl.div_rn(value.to(tl.float32), scale), -448.0), 448.0).to(tl.float8e4nv)
+    tl.store(Fp8Output + offset, quantized, mask=mask)
+
+
 class PreparedGatedRMSNorm:
     """Normalize BF16 groups and gate them with sigmoid(gate) or silu(gate).
 
@@ -126,15 +168,21 @@ class PreparedGatedRMSNorm:
     ``norm_before_gate=False`` gates in FP32 before computing the variance.
     A [heads, dim] weight gives each group separate affine parameters. Passing a
     preparation session declares compilation and tuning with the model's batch.
-    With an encoded destination, output=None omits the BF16 output entirely.
+    With an MXFP8 ``encoded`` or Tensor-FP8 ``fp8_output`` destination,
+    ``output=None`` omits the BF16 output store.
     """
 
     def __init__(self, hidden, gate, weight, output, live, *, eps, round_normalized=False, activation="sigmoid",
-                 norm_before_gate=True, session=None, name=None, encoded=None, z_scale=None):
+                 norm_before_gate=True, session=None, name=None, encoded=None, z_scale=None,
+                 fp8_output=None, fp8_input_scale=None):
         rows, heads, dim = hidden.shape
         gate_rows_contiguous = gate.stride()[1:] == (dim, 1)
-        if output is None and encoded is None:
-            raise ValueError("gated RMS norm requires a BF16 output or an encoded destination")
+        if (fp8_output is None) != (fp8_input_scale is None):
+            raise ValueError("Tensor-FP8 gated RMS norm requires both fp8_output and fp8_input_scale")
+        if encoded is not None and fp8_output is not None:
+            raise ValueError("gated RMS norm cannot combine MXFP8 encoded and Tensor-FP8 fp8_output destinations")
+        if output is None and encoded is None and fp8_output is None:
+            raise ValueError("gated RMS norm requires a BF16 output or an encoded/FP8 destination")
         outputs = () if output is None else (output,)
         if (gate.shape != hidden.shape or any(t.shape != hidden.shape for t in outputs)
                 or weight.shape not in ((dim,), (heads, dim))
@@ -145,13 +193,22 @@ class PreparedGatedRMSNorm:
             raise ValueError("gated RMS norm requires BF16 [rows,heads,dim] tensors with contiguous rows "
                              "and a [dim] or [heads,dim] weight")
         gate_scale = _prepare_scale_tensor(z_scale, hidden.device, name="z_scale")
+        fp8_scale = _prepare_scale_tensor(fp8_input_scale, hidden.device, name="fp8_input_scale",
+                                          allow_unit_none=False)
         if session is not None and gate_scale is not None:
             raise ValueError("prepared session gated RMS norm does not support non-unit z_scale")
+        if fp8_output is not None:
+            if (session is not None or fp8_output.dtype != torch.float8_e4m3fn
+                    or not fp8_output.is_contiguous() or fp8_output.device != hidden.device
+                    or fp8_output.shape not in ((rows, heads * dim), (rows, heads, dim))):
+                raise ValueError("Tensor-FP8 gated RMS norm requires contiguous FP8 [rows,heads*dim] or "
+                                 "[rows,heads,dim] output without a preparation session")
         self.head_block = min(8, triton.next_power_of_2(heads))
-        # Pass a read-only placeholder tensor when HAS_GATE_SCALE is False so AOTInductor
-        # never emits a None pointer operand for the unused scale argument.
+        # Pass non-None placeholder tensors for unused optional pointers so AOTInductor
+        # never emits a None pointer operand.
         gate_scale_arg = weight if gate_scale is None else gate_scale
-        self.args = (hidden, gate, weight, output, live, gate.stride(0), gate_scale_arg)
+        output_arg = fp8_output if (output is None and fp8_output is not None) else output
+        self.args = (hidden, gate, weight, output_arg, live, gate.stride(0), gate_scale_arg)
         self.grid = (rows, triton.cdiv(heads, self.head_block), 1)
         self.options = {"EPS": float(eps), "HEADS": heads, "DIM": dim, "HEAD_BLOCK": self.head_block,
                         "ROUND_NORMALIZED": bool(round_normalized),
@@ -168,6 +225,10 @@ class PreparedGatedRMSNorm:
             self.kernel = _gated_rms_norm_mxfp8
             self.args += (encoded.values, encoded.scale_rows.view(torch.uint8),
                           mxfp8.dense_scale_storage(encoded.scale_mma))
+        elif fp8_output is not None:
+            self.kernel = _gated_rms_norm_tensor_fp8
+            self.args += (fp8_output, fp8_scale)
+            self.options["WRITE_BF16"] = output is not None
         self.plan = None
         if session is None:
             self.compiled = warmup_triton(self.kernel, self.args, self.grid, **self.options)
@@ -184,14 +245,22 @@ class PreparedGatedRMSNorm:
             self.live = None
         self.output_shape = tuple(hidden.shape)
         self.output_dtype = hidden.dtype
-        self.writes_output = output is not None
-        self.encoded = len(self.args) > 7
+        self.encoded = self.kernel is _gated_rms_norm_mxfp8
+        if self.kernel is _gated_rms_norm_tensor_fp8:
+            self.writes_output = bool(self.options["WRITE_BF16"])
+            self.fp8_output_shape = tuple(self.args[7].shape)
+            self.fp8_scale = self.args[8]
+        else:
+            self.writes_output = output is not None
+            self.fp8_output_shape = None
+            self.fp8_scale = None
         self.args = None
         return self
 
     def __call__(self, hidden=None, gate=None, *, encoded_bases=None, live=None):
         args = self.args
         output = None
+        fp8_output = None
         if args is None:
             if hidden is None or gate is None:
                 raise ValueError("functional gated norm requires hidden and gate operands")
@@ -200,15 +269,23 @@ class PreparedGatedRMSNorm:
             live = self.live if live is None else live
             if live is None:
                 raise ValueError("functional gated norm requires a live count")
-            args = (hidden, gate, self.weight, output, live, gate.stride(0), self.gate_scale)
-            if self.encoded:
-                if encoded_bases is None:
-                    raise ValueError("functional encoded gated norm requires destination bases")
-                args += tuple(encoded_bases)
+            if getattr(self, "fp8_output_shape", None) is not None:
+                fp8_output = torch.empty(self.fp8_output_shape, dtype=torch.float8_e4m3fn, device=hidden.device)
+                output_arg = fp8_output if output is None else output
+                args = (hidden, gate, self.weight, output_arg, live, gate.stride(0), self.gate_scale,
+                        fp8_output, self.fp8_scale)
+            else:
+                args = (hidden, gate, self.weight, output, live, gate.stride(0), self.gate_scale)
+                if self.encoded:
+                    if encoded_bases is None:
+                        raise ValueError("functional encoded gated norm requires destination bases")
+                    args += tuple(encoded_bases)
         if self.plan is None:
             launch_triton(self.kernel, self.compiled, args, self.grid, **self.options)
         else:
             from .gated_norm_preparation import execute
 
             execute(*args[:5], self.plan.handle)
+        if fp8_output is not None:
+            return fp8_output if output is None else (output, fp8_output)
         return output

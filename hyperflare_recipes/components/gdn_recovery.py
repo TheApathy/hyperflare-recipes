@@ -205,16 +205,18 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
 def _verify_gated(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output,
                   Delta, Keys, Decay, Queries, Beta, Gate, NormWeight, NumTokens,
                   mixed_stride, a_stride, b_stride, state_stride, slot_stride, gate_stride, GateScale,
+                  Fp8Scale,
                   KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
                   WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr,
                   MAX_TOKENS: tl.constexpr, SEQUENCES: tl.constexpr, TAIL_STEPS: tl.constexpr,
                   NORM_EPS: tl.constexpr, ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr,
                   SILU_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr,
                   STATE_ALIGNMENT: tl.constexpr, IN_PLACE: tl.constexpr, PRECOMPUTED: tl.constexpr,
-                  HAS_GATE_SCALE: tl.constexpr = False):
+                  HAS_GATE_SCALE: tl.constexpr = False,
+                  HAS_FP8_OUTPUT: tl.constexpr = False):
     # One 8-warp CTA owns the complete 128x128 FP32 state of one (request, value_head),
     # computing all 128 head output channels in registers and applying exact FP32 gated RMSNorm
-    # before writing the final BF16 output directly.
+    # before writing the final BF16 or Tensor-FP8 output directly.
     request_head = tl.program_id(1)
     request = request_head // VALUE_HEADS
     head = request_head % VALUE_HEADS
@@ -232,7 +234,7 @@ def _verify_gated(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Outp
                 if position < end - start:
                     token = (start + position).to(tl.int64)
                     tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows,
-                             tl.zeros((128,), tl.bfloat16))
+                             tl.zeros((128,), tl.float8e4nv if HAS_FP8_OUTPUT else tl.bfloat16))
         else:
             state_base = tl.multiple_of(slot * state_stride, STATE_ALIGNMENT)
             offsets = state_base + head * (128 * 128) + rows[:, None] * 128 + keys[None, :]
@@ -240,6 +242,8 @@ def _verify_gated(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Outp
             norm_w = tl.load(NormWeight + (head * 128 if WEIGHT_PER_HEAD else 0) + rows).to(tl.float32)
             if HAS_GATE_SCALE:
                 z_scale = tl.load(GateScale)
+            if HAS_FP8_OUTPUT:
+                fp8_scale = tl.load(Fp8Scale)
             if not PRECOMPUTED:
                 a_scale = tl.exp(tl.load(ALog + head).to(tl.float32))
                 bias = tl.load(DtBias + head).to(tl.float32)
@@ -284,7 +288,13 @@ def _verify_gated(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Outp
                         z_val = z_val * z_scale
                     z_gate = z_val * tl.sigmoid(z_val) if SILU_GATE else tl.sigmoid(z_val)
                     gated = tl.where(token < live_tokens, hidden * z_gate, 0.0).to(tl.bfloat16)
-                    tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows, gated)
+                    if HAS_FP8_OUTPUT:
+                        gated_out = tl.minimum(
+                            tl.maximum(tl.div_rn(gated.to(tl.float32), fp8_scale), -448.0), 448.0
+                        ).to(tl.float8e4nv)
+                    else:
+                        gated_out = gated
+                    tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows, gated_out)
                     if not IN_PLACE:
                         tl.store(Delta + ((request * VALUE_HEADS + head) * RECORD_WIDTH + position) * 128 + rows, delta)
                         if not PRECOMPUTED:
@@ -299,7 +309,7 @@ def _verify_gated(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Outp
             tok = request + step * SEQUENCES
             if (tok >= live_tokens) & (tok < MAX_TOKENS):
                 tl.store(Output + tok.to(tl.int64) * (VALUE_HEADS * 128) + head * 128 + rows,
-                         tl.zeros((128,), tl.bfloat16))
+                         tl.zeros((128,), tl.float8e4nv if HAS_FP8_OUTPUT else tl.bfloat16))
 
 
 @triton.autotune(configs=[_COMMIT_CONFIG], key=[])
@@ -396,22 +406,28 @@ class PreparedRecoveredRecurrence:
                  key_heads: int, value_heads: int, convolution=None, buffers=None,
                  z=None, norm_weight=None, norm_eps: float | None = None,
                  norm_activation: str = "sigmoid", round_normalized: bool = True,
-                 z_scale: float | torch.Tensor | None = None):
+                 z_scale: float | torch.Tensor | None = None,
+                 fp8_input_scale: float | torch.Tensor | None = None):
         sequences = metadata.query_start_loc.numel() - 1
         width = metadata.state_indices.shape[1]
         record_width = width if records is None else records.delta.shape[2]
+        fused_norm = z is not None or norm_weight is not None or norm_eps is not None
+        has_fp8_output = fp8_input_scale is not None
+        if has_fp8_output and not fused_norm:
+            raise ValueError("fp8_input_scale requires fused GDN output norm")
+        expected_output_dtype = torch.float8_e4m3fn if has_fp8_output else torch.bfloat16
         if (state.ndim != 4 or state.shape[1:] != (value_heads, 128, 128) or state.dtype != torch.float32
                 or state.stride()[1:] != (128 * 128, 128, 1) or output.shape[-1] != value_heads * 128
-                or output.dtype != torch.bfloat16 or not output.is_contiguous()
+                or output.dtype != expected_output_dtype or not output.is_contiguous()
                 or (records is not None and (records.delta.shape[1:] != (value_heads, record_width, 128)
                     or records.keys.shape[1:] != (key_heads, record_width, 128)
                     or records.keys.shape[0] != records.delta.shape[0] or records.delta.shape[0] < sequences))
                 or not 1 <= width <= record_width <= 16 or value_heads % key_heads
                 or mixed_qkv.stride(1) != 1 or a.stride(1) != 1 or b.stride(1) != 1):
-            raise ValueError("recovered GDN verification requires packed FP32 state slots, contiguous BF16 "
-                             "output and per-request records for its head geometry")
-        fused_norm = z is not None or norm_weight is not None or norm_eps is not None
+            raise ValueError("recovered GDN verification requires packed FP32 state slots, contiguous output "
+                             "matching its precision, and per-request records for its head geometry")
         gate_scale = None
+        fp8_scale = None
         if not fused_norm:
             if z_scale is not None and not (type(z_scale) in (int, float) and float(z_scale) == 1.0):
                 raise ValueError("z_scale requires fused GDN output norm")
@@ -447,6 +463,17 @@ class PreparedRecoveredRecurrence:
                 if float(z_scale) != 1.0:
                     gate_scale = persistent_copy(torch.tensor([float(z_scale)], dtype=torch.float32, device=state.device))
                     record_numeric_tensor(gate_scale)
+            if isinstance(fp8_input_scale, torch.Tensor):
+                if (fp8_input_scale.dtype != torch.float32 or fp8_input_scale.numel() != 1
+                        or fp8_input_scale.ndim > 1 or not fp8_input_scale.is_contiguous()
+                        or fp8_input_scale.device != state.device):
+                    raise ValueError("fused GDN output norm fp8_input_scale tensor must be a contiguous 1-element FP32 tensor on the state device")
+                fp8_scale = fp8_input_scale.reshape(1)
+            elif fp8_input_scale is not None:
+                if type(fp8_input_scale) not in (int, float) or not math.isfinite(fp8_input_scale) or fp8_input_scale <= 0:
+                    raise ValueError("fused GDN output norm fp8_input_scale must be a positive finite float or 1-element FP32 tensor")
+                fp8_scale = persistent_copy(torch.tensor([float(fp8_input_scale)], dtype=torch.float32, device=state.device))
+                record_numeric_tensor(fp8_scale)
         slots = metadata.state_indices[:, 0]
         # In place, the record operands are never stored through; the state stands in for them.
         delta, keys, decay = (state, state, state) if records is None else (records.delta, records.keys, records.decay)
@@ -502,10 +529,11 @@ class PreparedRecoveredRecurrence:
             tokens = output.shape[0]
             state_alignment = math.gcd(4, state.data_ptr() // 4, state.stride(0)) if state.data_ptr() % 4 == 0 else 1
             gate_scale_arg = norm_weight if gate_scale is None else gate_scale
+            fp8_scale_arg = norm_weight if fp8_scale is None else fp8_scale
             self.args = (mixed_qkv, a, b, A_log, dt_bias, state, metadata.query_start_loc, slots, metadata.num_seqs,
                          output, delta, keys, decay, queries, beta, z, norm_weight, metadata.num_tokens,
                          mixed_qkv.stride(0), a.stride(0), b.stride(0), state.stride(0),
-                         metadata.state_indices.stride(0), z.stride(0), gate_scale_arg)
+                         metadata.state_indices.stride(0), z.stride(0), gate_scale_arg, fp8_scale_arg)
             self.options = {
                 "KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
                 "WINDOW": width, "RECORD_WIDTH": record_width,
@@ -518,6 +546,7 @@ class PreparedRecoveredRecurrence:
                 "STATE_ALIGNMENT": state_alignment,
                 "IN_PLACE": records is None, "PRECOMPUTED": precomputed,
                 "HAS_GATE_SCALE": gate_scale is not None,
+                "HAS_FP8_OUTPUT": has_fp8_output,
             }
             self.grid = (1, sequences * value_heads, 1)
             self.compiled = warmup_triton(_verify_gated.fn, self.args, self.grid,
@@ -543,18 +572,21 @@ class PreparedRecoveredRecurrence:
         if fused_norm:
             (mixed, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
              output, delta, keys, decay, queries, beta, z, norm_weight, num_tokens,
-             _, _, _, state_stride, slot_stride, _, gate_scale) = self.args
+             _, _, _, state_stride, slot_stride, _, gate_scale, fp8_scale) = self.args
             self.persistent = (A_log, dt_bias, state, None if dynamic_metadata else starts,
                                None if dynamic_metadata else slots, None if dynamic_metadata else num_seqs,
                                norm_weight, None if dynamic_metadata else num_tokens, gate_scale)
+            self.fp8_scale = fp8_scale
         else:
             (mixed, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
              output, delta, keys, decay, queries, beta, _, _, _, state_stride, slot_stride) = self.args
             self.persistent = (A_log, dt_bias, state, None if dynamic_metadata else starts,
                                None if dynamic_metadata else slots, None if dynamic_metadata else num_seqs)
+            self.fp8_scale = None
         self.record_layout = (None if self.options["IN_PLACE"] else tuple(
             (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype) for tensor in (delta, keys, decay)))
         self.output_shape = tuple(output.shape)
+        self.output_dtype = output.dtype
         self.recovery_shapes = (tuple(queries.shape), tuple(beta.shape)) if self.prepare_args is not None else None
         self.state_strides = (state_stride, slot_stride)
         self.convolution_operands = self.prepare_args[17:] if self.fused_convolution else None
@@ -602,7 +634,7 @@ class PreparedRecoveredRecurrence:
                                for tensor in (delta, keys, decay))
                 if layout != self.record_layout or any(tensor.device != state.device for tensor in (delta, keys, decay)):
                     raise ValueError("GDN correction records differ from the prepared layout")
-            output = torch.empty(self.output_shape, dtype=torch.bfloat16, device=state.device)
+            output = torch.empty(self.output_shape, dtype=getattr(self, "output_dtype", torch.bfloat16), device=state.device)
             queries, beta = (state, state)
             if self.recovery_shapes is not None:
                 queries = torch.empty(self.recovery_shapes[0], dtype=torch.float32, device=state.device)
@@ -621,7 +653,8 @@ class PreparedRecoveredRecurrence:
             if fused_norm:
                 args = (mixed_qkv, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
                         output, delta, keys, decay, queries, beta, z, norm_weight, num_tokens,
-                        mixed_qkv.stride(0), a.stride(0), b.stride(0), *self.state_strides, z.stride(0), gate_scale)
+                        mixed_qkv.stride(0), a.stride(0), b.stride(0), *self.state_strides, z.stride(0),
+                        gate_scale, self.fp8_scale)
             else:
                 args = (mixed_qkv, a, b, A_log, dt_bias, state, starts, slots, num_seqs,
                         output, delta, keys, decay, queries, beta, mixed_qkv.stride(0), a.stride(0),

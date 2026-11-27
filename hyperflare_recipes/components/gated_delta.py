@@ -129,6 +129,11 @@ class GDNScratch:
     def mxfp8_output(self):
         return self.allocate_mxfp8_output()
 
+    @cached_property
+    def gated_fp8(self) -> torch.Tensor:
+        """Contiguous Tensor-FP8 buffer for fused gated-norm outputs shared across serialized layers."""
+        return torch.zeros_like(self.gated, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+
     def allocate_mxfp8_output(self, *, buffers=None):
         from b12x.quantization import mxfp8
 
@@ -440,11 +445,21 @@ class PreparedGDN:
         self.recovered = None
         self.chunked = None
         self.fused_recovery_norm = False
+        self.fp8_output_scale = None
+        self.gated_fp8 = None
+        tensor_fp8_out = (
+            prepare_projections
+            and partitions is None
+            and isinstance(projections["out_proj"], TensorFP8Weight)
+        )
         if mode == "decode" and (records is not None or in_place):
             # Speculative verification records corrections and the round commits the accepted ones;
             # single-token rounds advance the committed state in place.
             # Fuse gated RMSNorm directly into verification when no MXFP8 output encoding is attached.
             self.fused_recovery_norm = self.output_encoding is None
+            if self.fused_recovery_norm and tensor_fp8_out:
+                self.fp8_output_scale = projections["out_proj"].input_scale
+                self.gated_fp8 = scratch.gated_fp8
             norm_kwargs = (
                 dict(
                     z=scratch.z,
@@ -453,14 +468,20 @@ class PreparedGDN:
                     norm_activation=module.norm.activation,
                     round_normalized=True,
                     z_scale=self._z_scale_tensor,
+                    fp8_input_scale=self.fp8_output_scale,
                 )
                 if self.fused_recovery_norm
                 else {}
             )
+            recovery_output = (
+                (self.gated_fp8 if self.gated_fp8 is not None else scratch.gated)
+                if self.fused_recovery_norm
+                else scratch.recurrence
+            )
             self.recovered = PreparedRecoveredRecurrence(
                 mixed_qkv=scratch.convolved_qkv, a=scratch.a, b=scratch.b, A_log=module.A_log,
                 dt_bias=module.dt_bias, state=state.recurrent, metadata=metadata,
-                output=scratch.gated if self.fused_recovery_norm else scratch.recurrence,
+                output=recovery_output,
                 records=records, key_heads=self.key_heads, value_heads=self.value_heads,
                 convolution=conv_args if fused_convolution else None, buffers=gdn_buffers,
                 **norm_kwargs)
@@ -547,13 +568,18 @@ class PreparedGDN:
             )
         if mode != "decode" or (self.recovered is not None and not self.fused_recovery_norm):
             # Qwen's gated norm, fused: it rounds normalized values to BF16 before weighting.
+            if mode != "decode" and self.output_encoding is None and tensor_fp8_out:
+                self.fp8_output_scale = projections["out_proj"].input_scale
+                self.gated_fp8 = scratch.gated_fp8
             self.output_norm = PreparedGatedRMSNorm(
                 scratch.recurrence.view(self.tokens, self.value_heads, 128),
                 scratch.z.view(self.tokens, self.value_heads, 128), module.norm.weight,
-                None if self.output_encoding is not None else scratch.gated.view(self.tokens, self.value_heads, 128),
+                None if (self.output_encoding is not None or self.gated_fp8 is not None)
+                else scratch.gated.view(self.tokens, self.value_heads, 128),
                 metadata.num_tokens,
                 eps=module.norm.variance_epsilon, round_normalized=True, activation=module.norm.activation,
-                encoded=self.output_encoding, z_scale=self._z_scale_tensor)
+                encoded=self.output_encoding, z_scale=self._z_scale_tensor,
+                fp8_output=self.gated_fp8, fp8_input_scale=self.fp8_output_scale)
 
     def functional(self, *, session, dynamic_metadata=False):
         """Keep selected kernels and persistent state while tracing intermediate allocations."""
@@ -602,6 +628,7 @@ class PreparedGDN:
         self.recurrent_binding = None
         self.scratch = None
         self.output_encoding = None
+        self.gated_fp8 = None
         self.workspace = None
         self._binding_workspace = None
         if getattr(self, "_dynamic_metadata", False):
@@ -666,7 +693,7 @@ class PreparedGDN:
                                  live=metadata.num_tokens)
         return (recurrence if gated is None else gated).view(self.tokens, -1), encoded
 
-    def _functional(self, source, *, records=None, metadata=None, partitions=None):
+    def _functional(self, source, *, fp8_source=None, records=None, metadata=None, partitions=None):
         if not self._functional_ready:
             raise RuntimeError("functional GDN requires completed sequence binding finalization")
         if self.fused_qkvzba:
@@ -675,10 +702,15 @@ class PreparedGDN:
         elif self.parallel_projections is not None:
             qkvz, ba = self.parallel_projections(source)
         else:
-            qkvz = self.projections["in_proj_qkvz"](source) if self.fused_qkvz else None
-            if qkvz is None:
-                projected = self.projections["in_proj_qkv"](source)
-                z = self.projections["in_proj_z"](source)
+            if self.fused_qkvz:
+                qkvz_proj = self.projections["in_proj_qkvz"]
+                qkvz_in = fp8_source if (fp8_source is not None and isinstance(qkvz_proj, TensorFP8Projection)) else source
+                qkvz = qkvz_proj(qkvz_in)
+            else:
+                qkvz = None
+                qkv_proj, z_proj = self.projections["in_proj_qkv"], self.projections["in_proj_z"]
+                projected = qkv_proj(fp8_source if (fp8_source is not None and isinstance(qkv_proj, TensorFP8Projection)) else source)
+                z = z_proj(fp8_source if (fp8_source is not None and isinstance(z_proj, TensorFP8Projection)) else source)
             ba = self.projections["in_proj_ba"](source)
         if qkvz is not None:
             projected, z = qkvz.split((10240 // self.world_size, 6144 // self.world_size), dim=-1)
@@ -706,9 +738,9 @@ class PreparedGDN:
             return self.projections["out_proj"](gated)
         return self.projections["out_proj"](gated, encoded_bases=encoded)
 
-    def __call__(self, source: torch.Tensor, *, records=None, metadata=None, partitions=None) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, fp8_source=None, records=None, metadata=None, partitions=None) -> torch.Tensor:
         if getattr(self, "_functional_requested", False):
-            return self._functional(source, records=records, metadata=metadata, partitions=partitions)
+            return self._functional(source, fp8_source=fp8_source, records=records, metadata=metadata, partitions=partitions)
         if records is not None or metadata is not None or partitions is not None:
             raise ValueError("runtime GDN operands require functional execution")
         scratch = self.scratch
@@ -716,10 +748,12 @@ class PreparedGDN:
             self.projections["in_proj_qkvzba"](source)
         elif self.parallel_projections is None:
             if self.fused_qkvz:
-                self.projections["in_proj_qkvz"](source)
+                qkvz_proj = self.projections["in_proj_qkvz"]
+                qkvz_proj(fp8_source if (fp8_source is not None and isinstance(qkvz_proj, TensorFP8Projection)) else source)
             else:
-                self.projections["in_proj_qkv"](source)
-                self.projections["in_proj_z"](source)
+                qkv_proj, z_proj = self.projections["in_proj_qkv"], self.projections["in_proj_z"]
+                qkv_proj(fp8_source if (fp8_source is not None and isinstance(qkv_proj, TensorFP8Projection)) else source)
+                z_proj(fp8_source if (fp8_source is not None and isinstance(z_proj, TensorFP8Projection)) else source)
             self.projections["in_proj_ba"](source)
         else:
             self.parallel_projections(source)
@@ -731,7 +765,7 @@ class PreparedGDN:
                 part.gather(scratch.projected_ba, part.scratch.projected_ba)
                 sequence.run_sequence()
             self.partitions.combine(tuple(part.scratch.gated for part in self.partitions.parts), scratch.gated)
-        return self.projections["out_proj"](scratch.gated)
+        return self.projections["out_proj"](self.gated_fp8 if self.gated_fp8 is not None else scratch.gated)
 
     def run_sequence(self):
         scratch = self.scratch

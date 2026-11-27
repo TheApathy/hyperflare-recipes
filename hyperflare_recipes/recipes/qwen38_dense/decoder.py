@@ -13,13 +13,13 @@ import triton
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.dflash2 import PreparedContextCapture
 from hyperflare_recipes.components.gated_delta import GDNScratch, PreparedGDN
-from hyperflare_recipes.components.head_gate import PreparedHeadGate
+from hyperflare_recipes.components.head_gate import PreparedHeadGate, PreparedHeadGateFP8
 from hyperflare_recipes.components.linear import QuantizedProjection, prepare_projection
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
 from hyperflare_recipes.components.paged_batch import rotary_offset_region, rotary_positions
 from hyperflare_recipes.components.recurrent import DeltaMetadata, _commit_convolution
-from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+from hyperflare_recipes.components.rms_norm import PreparedRMSNorm, PreparedRMSNormFP8
 from hyperflare_recipes.components.head_norm_rope import qk_head_norm_rope_kv_write
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -139,6 +139,57 @@ class RMSNorm(torch.nn.Module):
         return self.operation(source, residual)
 
 
+class RMSNormFP8(torch.nn.Module):
+    def __init__(self, canonical, source, fp8_output, fp8_input_scale, *, bf16_output=None, residual=None):
+        super().__init__()
+        self.operation = PreparedRMSNormFP8(
+            source, canonical.weight, fp8_output, fp8_input_scale, eps=canonical.eps,
+            bf16_output=bf16_output, zero_centered=True, residual=residual,
+        ).functional()
+
+    def forward(self, source, residual=None):
+        return self.operation(source, residual)
+
+
+def _scales_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
+    if left.is_meta or right.is_meta:
+        return False
+    return torch.equal(left.reshape(1).view(torch.uint8), right.reshape(1).view(torch.uint8))
+
+
+def _input_layernorm_fp8_spec(weights, index, block_type, *, cache_only=False):
+    """Return ``(fp8_input_scale, write_bf16)`` when layer input_layernorm can emit calibrated FP8."""
+    prefix = f"layers.{index}."
+    if block_type == "linear_attention":
+        attn_prefix = prefix + "linear_attn."
+        if attn_prefix + "in_proj_qkvzba" in weights.projections:
+            return None
+        fp8_keys = (("in_proj_qkvz",) if attn_prefix + "in_proj_qkvz" in weights.projections
+                    else ("in_proj_qkv", "in_proj_z"))
+        fp8_weights = [weights.projections[attn_prefix + field] for field in fp8_keys]
+        if not all(isinstance(weight, TensorFP8Weight) for weight in fp8_weights):
+            return None
+        scale = fp8_weights[0].input_scale
+        if any(not _scales_equal(weight.input_scale, scale) for weight in fp8_weights[1:]):
+            return None
+        ba_weight = weights.projections[attn_prefix + "in_proj_ba"]
+        ba_same_fp8 = isinstance(ba_weight, TensorFP8Weight) and _scales_equal(ba_weight.input_scale, scale)
+        return scale, not ba_same_fp8
+    attn_prefix = prefix + "self_attn."
+    if attn_prefix + "qgkv_proj" in weights.projections:
+        attn_keys = ("qgkv_proj",)
+    else:
+        kv_keys = ("kv_proj",) if attn_prefix + "kv_proj" in weights.projections else ("k_proj", "v_proj")
+        attn_keys = kv_keys if cache_only else ("q_proj", *kv_keys)
+    attn_weights = [weights.projections[attn_prefix + field] for field in attn_keys]
+    if not all(isinstance(weight, TensorFP8Weight) for weight in attn_weights):
+        return None
+    scale = attn_weights[0].input_scale
+    if any(not _scales_equal(weight.input_scale, scale) for weight in attn_weights[1:]):
+        return None
+    return scale, False
+
+
 class ResidualNormalizedLayer(torch.nn.Module):
     """Compute attention and MLP branches with prepared residual normalization."""
 
@@ -156,7 +207,12 @@ class ResidualNormalizedLayer(torch.nn.Module):
                                         metadata=metadata, slots=slots, lengths=lengths)
             return hidden_states, None
         if layer.block_type == "linear_attention":
-            attended = layer.linear_attn(normalized, records=records, metadata=delta)
+            if isinstance(normalized, tuple):
+                bf16_norm, fp8_norm = normalized
+                attended = layer.linear_attn(bf16_norm, fp8_hidden_states=fp8_norm,
+                                             records=records, metadata=delta)
+            else:
+                attended = layer.linear_attn(normalized, records=records, metadata=delta)
         else:
             attended, _ = layer.self_attn(normalized, position_embeddings=position_embeddings,
                                           metadata=metadata, slots=slots, lengths=lengths)
@@ -178,8 +234,8 @@ class RecurrentAttention(torch.nn.Module):
         super().__init__()
         self.operation = operation
 
-    def forward(self, hidden_states, records=None, *, metadata, **kwargs):
-        return self.operation(hidden_states, records=records, metadata=metadata)
+    def forward(self, hidden_states, records=None, *, metadata, fp8_hidden_states=None, **kwargs):
+        return self.operation(hidden_states, fp8_source=fp8_hidden_states, records=records, metadata=metadata)
 
 
 def _attention_query_dtype(source, metadata, mode, head_dim):
@@ -324,12 +380,26 @@ class FullAttention(torch.nn.Module):
                                                     page_table=None, cu_seqlens_q=None)
         self.lengths = None
         self.output_gate = None
+        self.output_gate_fp8 = False
         if mode != "prefill":
-            values = (attended.view(tokens, self.heads * self.dim, 1) if packed
-                      else attended.view(tokens * self.heads, self.dim, 1))
-            gates = (gate.view(tokens, self.heads * self.dim) if packed
-                     else gate.view(tokens * self.heads, self.dim))
-            self.output_gate = PreparedHeadGate(values, gates, session=session, name=name + ".output_gate").functional(session=session)
+            o_proj_weight = weights.projections[prefix + "o_proj"]
+            if isinstance(o_proj_weight, TensorFP8Weight):
+                values = (attended.view(tokens, self.heads * self.dim) if packed
+                          else attended.view(tokens * self.heads, self.dim))
+                gates = (gate.view(tokens, self.heads * self.dim) if packed
+                         else gate.view(tokens * self.heads, self.dim))
+                fp8_out = empty("attended_fp8", self.heads * self.dim, torch.float8_e4m3fn).view(values.shape)
+                self.output_gate = PreparedHeadGateFP8(
+                    values, gates, fp8_out, o_proj_weight.input_scale,
+                    session=session, name=name + ".output_gate",
+                ).functional(session=session)
+                self.output_gate_fp8 = True
+            else:
+                values = (attended.view(tokens, self.heads * self.dim, 1) if packed
+                          else attended.view(tokens * self.heads, self.dim, 1))
+                gates = (gate.view(tokens, self.heads * self.dim) if packed
+                         else gate.view(tokens * self.heads, self.dim))
+                self.output_gate = PreparedHeadGate(values, gates, session=session, name=name + ".output_gate").functional(session=session)
 
     def write_cache(self, hidden_states, position_embeddings, metadata, *, slots=None, lengths=None):
         projected = {field: self.projections[field](hidden_states) for field in self.input_projections}
@@ -404,6 +474,13 @@ class FullAttention(torch.nn.Module):
         if not self.attention.gated:
             if self.output_gate is None:
                 attended.mul_(gate.reshape_as(attended).sigmoid())
+            elif getattr(self, "output_gate_fp8", False):
+                values = (attended.view(self.tokens, self.heads * self.dim) if self.packed
+                          else attended.view(self.tokens * self.heads, self.dim))
+                gates = (gate.view(self.tokens, self.heads * self.dim) if self.packed
+                         else gate.view(self.tokens * self.heads, self.dim))
+                gated_fp8 = self.output_gate(values, gates).view(self.tokens, self.heads * self.dim)
+                return self.projections["o_proj"](gated_fp8), None
             else:
                 values = (attended.view(self.tokens, self.heads * self.dim, 1) if self.packed
                           else attended.view(self.tokens * self.heads, self.dim, 1))
@@ -463,6 +540,7 @@ class PreparedDecoder:
                 mlp_buffers[field] = mlp_candidate(intermediate)
         mlp_input = _allocate_mlp_intermediate(weights, source)
         normalized = mlp_candidate(config.hidden)
+        fp8_normalized = None
         taps = () if weights.draft is None else tuple(config.draft.target_layers)
         last_index = len(weights.tree.layers) - 1
         # A non-terminal chunk never samples or saves last_hidden. When the final layer
@@ -480,10 +558,25 @@ class PreparedDecoder:
             layer = module_copy(original)
             prefix = f"layers.{index}."
             is_cache_only = cache_only_last and index == last_index
-            layer.input_layernorm = RMSNorm(original.input_layernorm,
-                mlp_buffers["down_proj"] if index else source, normalized,
-                session=session, name=name + "." + prefix + "input_layernorm",
-                residual=previous_attended if index else None)
+            fp8_spec = _input_layernorm_fp8_spec(weights, index, original.block_type, cache_only=is_cache_only)
+            if fp8_spec is not None:
+                fp8_scale, write_bf16 = fp8_spec
+                if fp8_normalized is None:
+                    fp8_normalized = torch.empty((source.shape[0], config.hidden),
+                                                 dtype=torch.float8_e4m3fn, device=source.device)
+                layer.input_layernorm = RMSNormFP8(
+                    original.input_layernorm,
+                    mlp_buffers["down_proj"] if index else source,
+                    fp8_normalized,
+                    fp8_scale,
+                    bf16_output=normalized if write_bf16 else None,
+                    residual=previous_attended if index else None,
+                )
+            else:
+                layer.input_layernorm = RMSNorm(original.input_layernorm,
+                    mlp_buffers["down_proj"] if index else source, normalized,
+                    session=session, name=name + "." + prefix + "input_layernorm",
+                    residual=previous_attended if index else None)
             if original.block_type == "linear_attention":
                 inputs = (("in_proj_qkvzba",) if prefix + "linear_attn.in_proj_qkvzba" in weights.projections
                           else ("in_proj_qkvz", "in_proj_ba") if prefix + "linear_attn.in_proj_qkvz" in weights.projections

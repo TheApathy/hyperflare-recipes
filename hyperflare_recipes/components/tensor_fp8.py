@@ -63,12 +63,13 @@ class TensorFP8Weight:
 
 class TensorFP8Projection:
     def __init__(self, source, weight, output, *, session, name, staging=None):
-        if (source.ndim != 2 or source.dtype != torch.bfloat16
+        if (source.ndim != 2 or source.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
                 or source.shape[1] != weight.packed.in_features
                 or output.shape != (source.shape[0], weight.packed.out_features)
-                or output.dtype != source.dtype or output.device != source.device):
-            raise ValueError("tensor-FP8 projection requires matching BF16 input and output matrices")
+                or output.dtype != torch.bfloat16 or output.device != source.device):
+            raise ValueError("tensor-FP8 projection requires BF16 or FP8 input and matching BF16 output matrices")
         self.weight, self.output = weight, output
+        self.input_shape = tuple(source.shape)
         self.per_block_scale = bool(weight.per_block_scale)
         self.activation_block_scale = None
         self.workspace_nbytes = None
@@ -205,9 +206,19 @@ class TensorFP8Projection:
         return self
 
     def __call__(self, source):
+        if source.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            raise ValueError("tensor-FP8 projection requires BF16 or pre-quantized FP8 input")
+        if (source.ndim != 2 or tuple(source.shape) != self.input_shape
+                or source.device != self.weight.packed.values.device):
+            raise ValueError("tensor-FP8 projection input shape or device differs from the prepared projection")
+        prequantized = source.dtype == torch.float8_e4m3fn
+        if prequantized and not source.is_contiguous():
+            raise ValueError("pre-quantized tensor-FP8 source must be contiguous")
         output, quantized = self.output, self.quantized
         if output is None:
-            quantized = (source.float() / self.weight.input_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+            quantized = source if prequantized else (
+                source.float() / self.weight.input_scale
+            ).clamp(-448, 448).to(torch.float8_e4m3fn)
             if self.use_scaled_mm:
                 shape, stride, dtype = self.output_layout
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
@@ -220,7 +231,10 @@ class TensorFP8Projection:
                 self._run_block_fp8(quantized, output)
                 return output
             return blockscaled.mm(quantized, self.weight.packed, plan=self.plan)
-        quantized.copy_((source.float() / self.weight.input_scale).clamp(-448, 448))
+        if prequantized:
+            quantized = source
+        else:
+            quantized.copy_((source.float() / self.weight.input_scale).clamp(-448, 448))
         if self.use_scaled_mm:
             _scaled_mm_out(quantized, self.weight.packed.values, self.unit_scale,
                            self.output_scale, output)

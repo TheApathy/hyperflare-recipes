@@ -200,19 +200,21 @@ def test_compilation_sees_every_recovery_store():
                                          (False, True, {"Output", "Delta"}),
                                          (True, False, {"Output", "State"})):
         for has_gate_scale in (False, True):
-            gated = mutated(gdn_recovery._verify_gated, (
-                "Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots", "NumSeqs", "Output",
-                "Delta", "Keys", "Decay", "Queries", "Beta", "Gate", "NormWeight", "NumTokens", "GateScale",
-            ), {
-                "KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "SCALE": 0.1,
-                "WINDOW": 8, "RECORD_WIDTH": 8, "MAX_TOKENS": 8, "SEQUENCES": 1, "TAIL_STEPS": 8,
-                "NORM_EPS": 1e-6, "ROUND_NORMALIZED": True, "BF16_WEIGHT": True,
-                "SILU_GATE": False, "WEIGHT_PER_HEAD": False, "STATE_ALIGNMENT": 4,
-                "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "state_stride": 1,
-                "slot_stride": 1, "gate_stride": 1, "IN_PLACE": in_place, "PRECOMPUTED": precomputed,
-                "HAS_GATE_SCALE": has_gate_scale,
-            })
-            assert gated == stores
+            for has_fp8_output in (False, True):
+                gated = mutated(gdn_recovery._verify_gated, (
+                    "Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots", "NumSeqs", "Output",
+                    "Delta", "Keys", "Decay", "Queries", "Beta", "Gate", "NormWeight", "NumTokens",
+                    "GateScale", "Fp8Scale",
+                ), {
+                    "KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "SCALE": 0.1,
+                    "WINDOW": 8, "RECORD_WIDTH": 8, "MAX_TOKENS": 8, "SEQUENCES": 1, "TAIL_STEPS": 8,
+                    "NORM_EPS": 1e-6, "ROUND_NORMALIZED": True, "BF16_WEIGHT": True,
+                    "SILU_GATE": False, "WEIGHT_PER_HEAD": False, "STATE_ALIGNMENT": 4,
+                    "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "state_stride": 1,
+                    "slot_stride": 1, "gate_stride": 1, "IN_PLACE": in_place, "PRECOMPUTED": precomputed,
+                    "HAS_GATE_SCALE": has_gate_scale, "HAS_FP8_OUTPUT": has_fp8_output,
+                })
+                assert gated == stores
 
 
 @pytest.mark.parametrize("width", [13, 16])
