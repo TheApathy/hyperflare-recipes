@@ -94,9 +94,18 @@ class TensorFP8Projection:
                 raise ValueError("tensor-FP8 staging requires sufficient contiguous device bytes")
             self.quantized = staging.flatten()[:source.numel()].view(torch.float8_e4m3fn).view(source.shape)
         rows = source.shape[0]
+        per_block_k_uniform = (
+            not self.per_block_scale
+            or weight.packed.block_scale.device.type == "meta"
+            or bool(torch.equal(
+                weight.packed.block_scale,
+                weight.packed.block_scale[:, :1].expand_as(weight.packed.block_scale),
+            ))
+        )
         self.use_scaled_mm = (
             rows >= _SCALED_MM_MIN_ROWS
             and rows % 16 == 0
+            and per_block_k_uniform
             and weight.packed.in_features == weight.packed.padded_in_features
             and weight.packed.in_features % 16 == 0
             and weight.packed.out_features % 16 == 0

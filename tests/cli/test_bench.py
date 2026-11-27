@@ -241,8 +241,8 @@ def test_bench_help_describes_measured_boundary(capsys):
 def test_unsupported_recipe_fails_before_preparation(tmp_path, capsys):
     config = tmp_path / "config.toml"
     config.write_text("")
-    assert main(["bench", "qwen3.8-flash", "--config", str(config)]) == 2
-    assert "ignition bench is not supported by recipe 'qwen38'" in capsys.readouterr().err
+    assert main(["bench", "gemma-4-12b", "--config", str(config)]) == 2
+    assert "ignition bench is not supported by recipe 'gemma4'" in capsys.readouterr().err
 
 
 def test_report_keeps_case_latency_and_equal_weight_score_separate(tmp_path, capsys):

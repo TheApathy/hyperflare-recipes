@@ -221,7 +221,7 @@ def test_qwen_help_reports_concurrency_and_target_row_defaults(command, capsys):
     output = " ".join(capsys.readouterr().out.split())
     assert "1..64; default: 32" in output
     assert "--speculative-token-capacity N" in output and "default: 128" in output
-    assert "Prepared verification: rectangular rows with CPU prefix selection." in output
+    assert "Prepared verification: packed rows with CPU prefix selection." in output
     assert "--mixed-prefill" in output
     assert "--force-moe-decode-a16" in output
     assert "--shard-hyperconnections" in output

@@ -227,7 +227,7 @@ def verify_prepared_scratch_arena(model, decoders, owners, evidence):
     """Check every Qwen operator's final scratch bindings before parity reset."""
     from ignition.preparation.scratch import ScratchArena
     from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention
-    from hyperflare_recipes.recipes.qwen38.gdn import PreparedGDN
+    from hyperflare_recipes.components.gated_delta import PreparedGDN
     from hyperflare_recipes.recipes.qwen38.vision import PreparedVision
 
     arenas = [owner for owner in model._resources if isinstance(owner, ScratchArena)]

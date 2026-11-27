@@ -47,13 +47,21 @@ def test_removed_layout_flags_are_unrecognized(command, flags, capsys):
     assert "unrecognized arguments:" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("alias", ("qwen3.8-flash", "glm-5.3-flash", "step5-preview-nvfp4"))
+@pytest.mark.parametrize("alias", ("glm-5.3-flash", "step5-preview-nvfp4"))
 def test_other_recipes_preserve_cpu_and_rectangular_defaults(alias):
     model = resolve(alias)
     assert settings(alias=alias) == model.recipe.speculation
     assert settings(alias=alias).draft_prefix_selection == "cpu"
     assert not settings(alias=alias).packed_verification
     assert not settings("--no-mtp-adaptive-verification", alias=alias).adaptive
+
+
+def test_qwen38_flash_preserves_cpu_and_packed_defaults():
+    model = resolve("qwen3.8-flash")
+    assert settings(alias="qwen3.8-flash") == model.recipe.speculation
+    assert settings(alias="qwen3.8-flash").draft_prefix_selection == "cpu"
+    assert settings(alias="qwen3.8-flash").packed_verification
+    assert not settings("--no-mtp-adaptive-verification", alias="qwen3.8-flash").adaptive
 
 
 def test_gpu_prefix_selection_is_printed():

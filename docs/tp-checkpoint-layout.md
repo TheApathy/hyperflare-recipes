@@ -3,7 +3,7 @@
 Flare accepts `csf_32x2_v1` and the slab encoding `csf` for compressed NVFP4
 expert scales. Both store packed FP4 weights and calibration unchanged,
 with a scale encoding independent of tensor-parallel size. The
-[FlashInfer format specification](https://github.com/NVIDIA/hyperflare-inference/blob/main/../flashinfer/docs/csf-scale-blocks.md)
+[FlashInfer format specification](https://github.com/local-inference-lab/flashinfer/blob/main/docs/csf-scale-blocks.md)
 defines the shared NVFP4 and MXFP4 representation and native destinations.
 
 In `csf_32x2_v1`, each scale matrix has five safetensors components: `csf32_bases` and

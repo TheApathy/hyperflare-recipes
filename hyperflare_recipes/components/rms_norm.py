@@ -91,7 +91,10 @@ def _pack_e2m1x2(lo, hi):
 
 
 @triton.autotune(configs=[_RMS_NORM_NVFP4_CONFIG], key=[])
-@triton.jit(do_not_specialize=["M"], do_not_specialize_on_alignment=["M"])
+@triton.jit(
+    do_not_specialize=["M"],
+    do_not_specialize_on_alignment=["source_stride", "residual_stride", "M"],
+)
 def _rms_norm_nvfp4_kernel(
     Source,
     Residual,
@@ -155,7 +158,7 @@ def _rms_norm_nvfp4_kernel(
         norm_bf16 = (values * inv_rms * weight).to(tl.bfloat16)
         x = tl.reshape(norm_bf16.to(tl.float32), (TILE_GROUPS, 16))
         amax = tl.max(tl.abs(x), axis=1)
-        sf = (amax * (1.0 / 6.0) * g).to(tl.float8e4nv)
+        sf = tl.minimum(amax * (1.0 / 6.0) * g, 448.0).to(tl.float8e4nv)
         scale = sf.to(tl.float32)
         effective_scale = scale * inv_g
         sf_byte = sf.to(tl.uint8, bitcast=True)
@@ -223,7 +226,7 @@ def _prepare_fp8_scale(scale, device):
 
 
 @triton.autotune(configs=[_RMS_NORM_FP8_CONFIG], key=[])
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["source_stride", "residual_stride"])
 def _rms_norm_fp8_kernel(
     Source,
     Residual,
@@ -530,7 +533,15 @@ class PreparedRMSNormFP8:
                 other_start, other_end = _byte_interval(other)
                 if out_start < other_end and other_start < out_end:
                     raise ValueError("RMSNormFP8 outputs must not overlap inputs or each other")
+        if residual is not None:
+            src_start, src_end = _byte_interval(source)
+            for other in (residual, weight, fp8_scale):
+                other_start, other_end = _byte_interval(other)
+                if src_start < other_end and other_start < src_end:
+                    raise ValueError("RMSNormFP8 in-place residual source must not overlap residual, weight, or scale")
         rows, hidden_size = source.shape
+        if hidden_size > 16384:
+            raise ValueError(f"RMSNormFP8 hidden_size {hidden_size} exceeds single-block limit 16384")
         block_h = max(256, triton.next_power_of_2(hidden_size))
         self.weight = weight
         self.fp8_scale = fp8_scale
@@ -585,6 +596,11 @@ class PreparedRMSNormFP8:
         elif residual is not None:
             raise ValueError("RMSNormFP8 prepared without residual does not accept a residual operand")
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["compiled"] = None
+        return state
+
     def __call__(self, source=None, residual=None):
         args = self.args
         if args is None:
@@ -609,7 +625,8 @@ class PreparedRMSNormFP8:
                 bf16_arg = bf16_output if self.write_bf16 else fp8_output
                 args = (source, residual_arg, self.weight, bf16_arg, fp8_output, self.fp8_scale,
                         source.stride(0), residual_arg.stride(0))
-        launch_triton(_rms_norm_fp8_kernel, self.compiled, args, self.grid, **self.options)
+        compiled = None if torch.compiler.is_compiling() else self.compiled
+        launch_triton(_rms_norm_fp8_kernel, compiled, args, self.grid, **self.options)
         return (bf16_output, fp8_output) if self.write_bf16 else fp8_output
 
 
@@ -669,6 +686,12 @@ class PreparedRMSNormNVFP4:
                 other_start, other_end = _byte_interval(other)
                 if out_start < other_end and other_start < out_end:
                     raise ValueError("RMSNormNVFP4 outputs must not overlap inputs or each other")
+        if residual is not None:
+            src_start, src_end = _byte_interval(source)
+            for other in (residual, weight, act_scale, weight_scale):
+                other_start, other_end = _byte_interval(other)
+                if src_start < other_end and other_start < src_end:
+                    raise ValueError("RMSNormNVFP4 in-place residual source must not overlap residual, weight, or scales")
         tile_k = min(1024, max(64, triton.next_power_of_2(hidden_size)))
         if use_ptx_fp4 is None:
             use_ptx_fp4 = (source.device.type == "cuda"
@@ -742,6 +765,11 @@ class PreparedRMSNormNVFP4:
         elif residual is not None:
             raise ValueError("RMSNormNVFP4 prepared without residual does not accept a residual operand")
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["compiled"] = None
+        return state
+
     def __call__(self, source=None, residual=None):
         args = self.args
         rows, hidden_size = self.input_shape
@@ -767,5 +795,6 @@ class PreparedRMSNormNVFP4:
                 args = (source, residual_arg, self.weight, nvfp4_output, scale_output,
                         self.act_scale, self.weight_scale, alpha_output,
                         source.stride(0), residual_arg.stride(0), rows)
-        launch_triton(_rms_norm_nvfp4_kernel, self.compiled, args, self.grid, **self.options)
+        compiled = None if torch.compiler.is_compiling() else self.compiled
+        launch_triton(_rms_norm_nvfp4_kernel, compiled, args, self.grid, **self.options)
         return NVFP4Encoded(nvfp4_output, scale_output, alpha_output)

@@ -70,7 +70,7 @@ A core's cache layouts are fixed when it is prepared.
 Set up the preparation environment and build the native CLI:
 
 ```sh
-uv sync --locked --extra prepare --extra test
+uv sync --locked --extra test
 cargo build --release --manifest-path flare-cli/Cargo.toml
 ```
 
@@ -141,13 +141,13 @@ The preparation dependency tracks the `main` branch of
 `local-inference-lab/flashinfer` in `pyproject.toml`; `uv.lock` records the
 resolved commit. `.github/workflows/track-flashinfer-main.yml` checks
 `local-inference-lab/flashinfer` `main` every 15 minutes and updates `uv.lock`
-on `main` when it advances, so `uv sync --locked --extra prepare --extra test`
+on `main` when it advances, so `uv sync --locked --extra test`
 tracks `main` without manual pin edits. To pull an unmerged commit ahead of the
 scheduled refresh, run `uv lock --upgrade-package flashinfer-python` or
 `python scripts/setup_preparation.py`.
 For local FlashInfer development, install the sibling
 checkout explicitly with `uv pip install --python .venv/bin/python --no-deps -e ../flashinfer`;
-`uv sync --locked --extra prepare --extra test` restores the Git dependency.
+`uv sync --locked --extra test` restores the Git dependency.
 Inspect that checkout and its local changes before modifying it. After changing
 Rust code in `heliopause/`, or Helios code used by the extension, rebuild the
 installed extension explicitly:
@@ -515,8 +515,9 @@ Export Qwen with up to five MTP draft tokens per round:
 
 Qwen defaults to 32 concurrent requests, five MTP draft tokens, and 128 target-token
 rows, with explicit flags and configuration taking precedence. Verification is
-rectangular: the default catalog covers five drafts per request through batch 16
-and three drafts at batch 32. A core's capacities are fixed at export.
+packed (`packed_verification=True`): the default catalog covers up to five drafts per
+request sharing 128 target rows across a 64-graph packed budget plus width-one graphs.
+A core's capacities are fixed at export.
 
 `ignition export qwen3.8-flash --speculative-method dflash2` selects
 [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
@@ -529,8 +530,9 @@ hyperconnection streams. Five independent draft attention layers retain the last
 snapshots and restored with the target's GDN, QSA, PLE, and position state.
 Mixed prefill is rejected; separate prefill and verification graphs retain the
 same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
-projections, and `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate
-proposal vocabulary head. Target weights retain checkpoint precision.
+projections, `--draft-body-quantization nvfp4` or `mxfp8` quantizes the draft
+body projections, and `--draft-head-quantization nvfp4` or `mxfp8` prepares a
+separate proposal vocabulary head. Target weights retain checkpoint precision.
 
 `ignition export qwen3.8-flash --force-moe-decode-a16` prepares the NVFP4 target
 routed experts as one packed W4A16 weight owner. Decode and speculative
@@ -712,7 +714,7 @@ again.
 ## DeepSeek V4.1 Flash
 
 The `deepseek-v4.1-flash` alias selects `deepseek-ai/DeepSeek-V4.1-Flash-1017`
-and supports TP3 and TP4 text generation, reasoning, DSML tool calls, and images
+and supports TP3, TP4, and TP6 text generation, reasoning, DSML tool calls, and images
 when the checkpoint contains its vision encoder.
 TP3 partitions the 2304-wide routed and shared experts into 768-wide shards
 without padding. Attention partitions whole output groups: padding eight groups
@@ -924,7 +926,7 @@ the full-vocabulary serial sampler.
 For a TP4, single-request configuration with seven drafts, run:
 
 ```sh
-.venv/bin/python -m ignition export deepseek-v4.1-flash --gpus 0,1,2,3 \
+.venv/bin/ignition export deepseek-v4.1-flash --gpus 0,1,2,3 \
   --max-concurrency 1 --mtp-draft-tokens 7 --speculative-token-capacity 8 \
   --prefill-chunk-size 4096 --expert-scale-compression native --mla-compute-mode bf16 \
   --draft-head-quantization nvfp4 --markov-head-quantization fp8 \
@@ -1858,7 +1860,8 @@ top-p 0.95, and top-k 64.
 
 ## Storage and graph capacities
 
-Gemma 4 and Muse Spark default to four concurrent requests. Gemma 4's speculative
+Gemma 4 and Muse Spark default to four concurrent requests; Inkling 2 Small defaults
+to eight concurrent requests. Gemma 4's speculative
 target-token capacity is the larger of padded concurrency and draft count plus
 one, giving six rows at its default settings. Muse Spark declares 32 packed
 target-token rows for seven DFlash2 drafts at concurrency four. Other recipes
@@ -1870,10 +1873,11 @@ selected GPUs.
 
 | Recipe | Draft tokens | Verification layout | Speculative graphs at default concurrency | Maximum drafts at batch 32 |
 |---|---:|---|---:|---:|
-| Qwen3.8 Flash, GLM 5.3 | 5 | Rectangular | 34 | 3 |
+| GLM 5.3 | 5 | Rectangular | 34 | 3 |
 | Step-5 | 3 | Rectangular | 24 | 3 |
-| DeepSeek V4, MiniMax M3.1 | 5 | Packed | 64 packed + 6 width-one | Up to 5, sharing 128 rows across requests |
+| Qwen3.8 Flash, DeepSeek V4, MiniMax M3.1 | 5 | Packed | 64 packed + 6 width-one | Up to 5, sharing 128 rows across requests |
 | DeepSeek V4.1, MiMo V2.6 Pro, Kimi K3, Kimi K3.1 Pro, Nemotron Bolt, Qwen3.8 27B | 7 | Packed | 64 packed + 6 width-one | Up to 7, sharing 128 rows across requests |
+| Inkling 2 Small | 7 | Packed | 64 packed + width-one at concurrency 8 | Up to 7, sharing 128 rows across requests |
 | Gemma 4 | 5 | Rectangular | 10 at concurrency 4 | Not prepared at default concurrency |
 | Muse Spark | 7 | Packed | 49 packed + 3 width-one at concurrency 4 | Not prepared above concurrency 4 |
 

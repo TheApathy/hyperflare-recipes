@@ -12,7 +12,7 @@ and `--eager` execution, is for fault diagnosis only. Its preparation resources,
 cache backing, and loading lifecycle differ from core serving, so its timings
 cannot establish apples-to-apples serving performance.
 
-`ignition bench` supports Qwen3.8-27B DFlash2, Kimi K3.1 Pro DSpark, and
+`ignition bench` supports Qwen3.8-27B DFlash2, Qwen3.8-Flash-Next, Kimi K3.1 Pro DSpark, and
 Nemotron Bolt LiLiCorr. It measures complete prepared speculative graph rounds
 or, with `--prefill --prefill-chunk-size N`, exact prefill chunk graphs
 for kernel and model iteration without export or HTTP. It uses real tokenized

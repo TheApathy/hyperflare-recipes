@@ -406,7 +406,11 @@ def _sparse_residual_blocks_kernel(
                     sprob = tl.load(PosSupportProbs + row.to(tl.int64) * K + k)
                     r_val = tl.where(token == sid, tl.maximum(q_val - sprob, 0.0), r_val)
     tl.store(BlockSum + out_idx, tl.sum(r_val, 0))
-    tl.store(BlockLastValid + out_idx, tl.max(tl.where(inside & (r_val > 0.0), token, -1), 0))
+    last_r = tl.max(tl.where(inside & (r_val > 0.0), token, -1), 0)
+    last_q = tl.max(tl.where(inside & (q_val > 0.0), token, -1), 0)
+    # Encode fallback target-support token as -(last_q + 2) when residual mass rounds to 0.
+    encoded_last = tl.where(last_r >= 0, last_r, tl.where(last_q >= 0, -(last_q + 2), -1))
+    tl.store(BlockLastValid + out_idx, encoded_last)
 
 
 @triton.jit
@@ -435,7 +439,9 @@ def _sparse_residual_sample_kernel(
     any_hit = tl.sum(hits.to(tl.int32), 0) > 0
     global_last = tl.max(block_last, 0)
     if not any_hit:
-        tl.store(OutTokens + row * WIDTH + pos, global_last.to(tl.int64))
+        target_fallback = tl.max(tl.where(block_last <= -2, -(block_last + 2), -1), 0)
+        chosen = tl.where(global_last >= 0, global_last, tl.maximum(target_fallback, 0))
+        tl.store(OutTokens + row * WIDTH + pos, chosen.to(tl.int64))
         return
     win_block = tl.min(tl.where(hits, b_idx, BLOCKS), 0)
     prefix_before = tl.sum(tl.where(b_idx == win_block - 1, block_cdf, 0.0), 0)
@@ -1131,7 +1137,8 @@ class PreparedStochasticVerification:
             if pos >= limit:
                 out.token_ids[row, pos] = 0
                 continue
-            q_row = target_probs[row, pos].clamp_min(0.0).clone()
+            q_raw = target_probs[row, pos].clamp_min(0.0)
+            q_row = q_raw.clone()
             if pos < width - 1:
                 if pos < limit - 1:
                     for sid, sprob in dedup_supports[pos].items():
@@ -1154,7 +1161,11 @@ class PreparedStochasticVerification:
             block_cdf = torch.cumsum(block_sums, 0)
             hits = (block_cdf > u_target) & (block_last >= 0)
             if not bool(hits.any().item()):
-                out.token_ids[row, pos] = int(block_last.max().item())
+                chosen = int(block_last.max().item())
+                if chosen < 0:
+                    q_nz = torch.nonzero(q_raw > 0.0, as_tuple=False)
+                    chosen = int(q_nz[-1].item()) if q_nz.numel() else 0
+                out.token_ids[row, pos] = chosen
             else:
                 win_block = int(torch.nonzero(hits, as_tuple=False)[0].item())
                 prefix_before = block_cdf[win_block - 1] if win_block > 0 else torch.tensor(0.0, dtype=torch.float32)

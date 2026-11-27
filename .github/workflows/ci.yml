@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Compile-check all Python sources
+        run: |
+          python3 -m compileall -q hyperflare_recipes qualify tests scripts tools
+
+      - name: Validate pyproject.toml, Markdown links, and hygiene
+        run: |
+          python3 - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert pyproject["project"]["name"] == "hyperflare-recipes"
+
+          # Verify zero broken relative Markdown links.
+          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+          broken = []
+          for md in sorted(Path(".").rglob("*.md")):
+              if ".venv" in md.parts or ".git" in md.parts:
+                  continue
+              text = md.read_text(encoding="utf-8")
+              for match in link_re.finditer(text):
+                  target = match.group(1).strip()
+                  if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  rel = target.split("#", 1)[0].split("?", 1)[0]
+                  if not rel:
+                      continue
+                  if not (md.parent / rel).exists():
+                      broken.append(f"{md}: {target}")
+          assert not broken, "Broken relative Markdown links:\n" + "\n".join(broken)
+
+          # Verify no hardcoded local /home/<user>/ paths leak into tracked text files.
+          home_re = re.compile(r"/home/[A-Za-z0-9_.-]+/")
+          leaks = []
+          for root in ("hyperflare_recipes", "qualify", "tests", "docs", "scripts"):
+              for path in Path(root).rglob("*"):
+                  if not path.is_file() or path.suffix not in (".py", ".md", ".json", ".toml", ".yml", ".yaml"):
+                      continue
+                  data = path.read_text(encoding="utf-8", errors="ignore")
+                  match = home_re.search(data)
+                  if match:
+                      leaks.append(f"{path}: contains {match.group(0)}")
+          assert not leaks, "Hardcoded user paths found:\n" + "\n".join(leaks)
+          print("All syntax, metadata, Markdown link, and hygiene checks passed.")
+          PY

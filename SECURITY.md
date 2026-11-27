@@ -2,11 +2,16 @@
 
 ## Reporting a vulnerability
 
-Report suspected security vulnerabilities in Hyperflare Recipes or Flare privately to the
-[NVIDIA Product Security Incident Response Team (PSIRT)](https://www.nvidia.com/en-us/security/report-vulnerability/).
-Use the vulnerability disclosure program linked on that page, or email
-[psirt@nvidia.com](mailto:psirt@nvidia.com). For email reports, encrypt the
-message using the NVIDIA public PGP key linked from the reporting page.
+This repository (`TheApathy/hyperflare-recipes`) is a community fork of
+`local-inference-lab/hyperflare-recipes`.
+
+- **Vulnerabilities specific to this fork:** report them privately using
+  [GitHub Private Vulnerability Reporting](https://github.com/TheApathy/hyperflare-recipes/security/advisories/new).
+- **Vulnerabilities affecting upstream Hyperflare Recipes or Flare:** report them
+  privately to the
+  [NVIDIA Product Security Incident Response Team (PSIRT)](https://www.nvidia.com/en-us/security/report-vulnerability/)
+  via the vulnerability disclosure program linked on that page, or email
+  [psirt@nvidia.com](mailto:psirt@nvidia.com) encrypted with the NVIDIA public PGP key.
 
 Do not disclose security vulnerabilities in public GitHub issues, discussions,
 or pull requests.

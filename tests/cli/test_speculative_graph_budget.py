@@ -56,7 +56,7 @@ def test_graph_budget_precedence_and_token_capacity_are_independent(tmp_path):
     )
 
 
-@pytest.mark.parametrize("alias", ["qwen3.8-flash", "glm-5.3-flash", "step5-preview-nvfp4"])
+@pytest.mark.parametrize("alias", ["glm-5.3-flash", "step5-preview-nvfp4"])
 def test_explicit_graph_budget_rejects_recipes_without_packed_rounds(alias):
     with pytest.raises(UsageError, match="--speculative-graph-budget"):
         selected("--speculative-graph-budget", "32", alias=alias)
@@ -117,7 +117,7 @@ def test_graph_budget_preserves_cpu_fixed_width_mode():
         SpeculationParameters(5, adaptive=False, packed_verification=True, draft_prefix_selection="gpu", graph_budget=64)
 
 
-@pytest.mark.parametrize("alias", ["deepseek-v4-flash", "mimo-v2.6-pro-mopd", "mimo-v2.6-flash-rl", "kimi-k3-mxfp4-csf", "qwen3.8-27b", "qwen3.8-27b-qad"])
+@pytest.mark.parametrize("alias", ["qwen3.8-flash", "deepseek-v4-flash", "mimo-v2.6-pro-mopd", "mimo-v2.6-flash-rl", "kimi-k3-mxfp4-csf", "qwen3.8-27b", "qwen3.8-27b-qad"])
 def test_cpu_packed_recipe_accepts_fixed_width_and_explicit_graph_budget(alias):
     value = selected("--no-mtp-adaptive-verification", "--speculative-graph-budget", "32", alias=alias)
     assert value.packed_verification and value.draft_prefix_selection == "cpu"

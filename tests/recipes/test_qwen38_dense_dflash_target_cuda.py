@@ -34,9 +34,13 @@ def test_checkpoint_compiled_packed_round_preserves_taps_and_inactive_state(chec
     from hyperflare_recipes.recipes.qwen38_dense.weights import ModelWeights
 
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
-    target = (Path(os.environ.get("FLARE_QWEN38_DENSE_CHECKPOINT",
-        "/home/luke/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
-        else resolve(checkpoint).snapshot(hub))
+    if checkpoint == "hybrid":
+        env_target = os.environ.get("FLARE_QWEN38_DENSE_CHECKPOINT")
+        if not env_target or not Path(env_target).is_dir():
+            pytest.skip("requires FLARE_QWEN38_DENSE_CHECKPOINT pointing to a local hybrid checkpoint")
+        target = Path(env_target)
+    else:
+        target = resolve(checkpoint).snapshot(hub)
     draft = hub / "models--incoai--Qwen3.8-27B-DFlash2/snapshots/015e795645c74b1a0eeef3b570031fb62e769bc5"
     assert (target / "config.json").is_file() and (draft / "model.safetensors").is_file()
     weights = ModelWeights.load(inspect_indexed_checkpoint(target), torch.device("cuda:0"), mtp=True, draft_snapshot=draft, online_mxfp8=online_mxfp8)

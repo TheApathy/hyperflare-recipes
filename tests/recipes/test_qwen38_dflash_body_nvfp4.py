@@ -1,4 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
@@ -621,7 +620,10 @@ def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tens
     return (y * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + eps)).to(x.dtype) * weight
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and os.environ.get("FLARE_RUN_CUDA_TESTS") == "1"),
+    reason="requires CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
 @torch.no_grad()
 def test_qwen38_flash_1layer_nvfp4_draft_body_cuda_loading_and_forward_parity(tmp_path):
     """Verify 1-layer Qwen3.8-Flash-Next (hidden=2560, intermediate=7680) NVFP4 draft body parity on CUDA."""

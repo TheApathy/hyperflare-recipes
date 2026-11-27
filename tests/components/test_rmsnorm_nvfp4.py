@@ -1,4 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
@@ -104,7 +103,7 @@ def test_prepared_rmsnorm_nvfp4_specialization_functional_and_validation(
     assert len(warmups) == 1
     kernel, args, grid, opts = warmups[0]
     assert kernel is rms_norm._rms_norm_nvfp4_kernel.fn
-    assert grid == (rows,)
+    assert grid == (rows, 1, 1)
     assert args[10] == rows
     assert opts["HIDDEN_SIZE"] == hidden
     assert opts["TILE_K"] == 1024

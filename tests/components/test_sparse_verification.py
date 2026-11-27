@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
 """CPU numerical equivalence and contract checks for sparse-support maximal-coupling verification."""
@@ -701,6 +701,35 @@ def test_parallel_draft_round_sparse_wiring_avoids_dense_draft_probabilities():
     assert acceptance.valid.all()
     assert acceptance.proposed_count.tolist() == [width, width]
     assert acceptance.accepted_drafts.tolist() == [width - 1, width - 1]
+
+
+def test_sparse_verification_zero_residual_fallback_never_emits_minus_one():
+    """Zero positive residual (e.g., draft p[7]=1.0, target q[7]=0.99991) falls back to target support, never -1."""
+    batch, width, vocab, k = 1, 2, 64, 4
+    state, slots, gens, live, rng = _build_state(batch, vocab, temperature=1.0, top_k=0, top_p=1.0, min_p=0.0)
+    # Seed 16549 reproduces u >= q/p = 0.99991 on draw 0 so draft token 7 is rejected while q - p <= 0 everywhere.
+    state.seed[0] = 16549
+    rng.target_offset[0] = 0
+
+    s_ids = torch.full((batch, width - 1, k), -1, dtype=torch.int64)
+    s_probs = torch.zeros((batch, width - 1, k), dtype=torch.float32)
+    s_ids[0, 0, 0] = 7
+    s_probs[0, 0, 0] = 1.0
+    draft_ids = torch.tensor([[7]], dtype=torch.int64)
+
+    target_probs = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    target_probs[0, 0, 7] = 0.99991  # within 1e-4 mass tolerance, strictly < p[7] = 1.0
+    target_probs[0, 1, 7] = 1.0
+
+    verify = PreparedStochasticVerification(
+        None, draft_ids, target_probs, state, slots, gens, live, rng=rng,
+        draft_support_ids=s_ids, draft_support_probs=s_probs, validate_target_probs=True,
+    )
+    verify.prepare()
+    actual = verify()
+    assert bool(actual.valid[0].item())
+    assert int(actual.proposed_count[0].item()) >= 1
+    assert int(actual.token_ids[0, 0].item()) == 7
 
 
 @pytest.mark.parametrize("width", [1, 8, 16])

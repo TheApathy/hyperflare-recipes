@@ -216,7 +216,7 @@ native `ignition debug-serve`.
   the graphs release their pool; preparation leaves only its headroom free
   beyond that, so `[memory] reserve` may need raising for large prefill chunks.
 - `--eager` requires a recipe that retains its forwards in the prepared model:
-  GLM-5.3 Flash (`glm53`) and MiniMax M3.1 Flash (`minimax_m3`) do. Other
-  recipes support graph replay only; `--eager` with them fails once preparation
-  has finished, reporting
+  GLM-5.3 Flash (`glm53`), MiniMax M3.1 Flash (`minimax_m3`), and Inkling 2
+  (`inkling2`) do. Other recipes support graph replay only; `--eager` with them
+  fails once preparation has finished, reporting
   `this recipe retains no prepared forwards; --eager requires them`.

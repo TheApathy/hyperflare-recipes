@@ -39,6 +39,10 @@ class Prepared:
             "model_contract": {"graphs": [{"state_rows_per_request": plan.live_rows // plan.concurrency}]}}
         self.buffers = {"memory_capacity": types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(
             tolist=lambda: [plan.live_rows + plan.snapshots + 1, pages or plan.pages]))}
+        self.signatures = (
+            {"speculative_packed": types.SimpleNamespace(packed_token_capacity=plan.speculative_token_capacity)}
+            if plan.speculation is not None and plan.speculation.packed_verification else {}
+        )
 
     def __enter__(self):
         return self
@@ -61,7 +65,7 @@ def host(monkeypatch, tmp_path):
     from ignition.preparation import module_images, core_storage, model_core
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("COLUMNS", "240")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     gpus = tuple(planning.Gpu(index, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{index:04d}", 96 * GIB, FREE, (12, 0))
                  for index in range(2))

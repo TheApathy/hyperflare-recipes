@@ -31,7 +31,7 @@ def _prepare_fp8_scale(scale, device):
 
 
 @triton.autotune(configs=[_HEAD_GATE_FP8_CONFIG], key=[])
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["gate_stride"])
 def _head_gate_fp8(Values, Gates, Output, Fp8Scale, gate_stride,
                    COLS: tl.constexpr, BLOCK_C: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
@@ -106,6 +106,16 @@ class PreparedHeadGateFP8:
                              "and matching contiguous FP8 output")
         rows, cols = values.shape
         fp8_scale = _prepare_fp8_scale(fp8_input_scale, values.device)
+        out_start = output.data_ptr()
+        out_end = out_start + output.numel() * output.element_size()
+        for other in (values, gates, fp8_scale):
+            other_start = other.data_ptr()
+            if other.ndim == 2:
+                other_bytes = ((other.shape[0] - 1) * other.stride(0) + other.shape[1]) * other.element_size()
+            else:
+                other_bytes = other.numel() * other.element_size()
+            if out_start < other_start + other_bytes and other_start < out_end:
+                raise ValueError("FP8 head gate output must not overlap values, gates, or scale")
         block_c = min(256, max(128, triton.next_power_of_2(cols)))
         self.input_shape = (rows, cols)
         self.device = values.device
@@ -121,6 +131,11 @@ class PreparedHeadGateFP8:
         del session
         self.args = None
         return self
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["compiled"] = None
+        return state
 
     def __call__(self, values=None, gates=None):
         args = self.args
@@ -149,5 +164,6 @@ class PreparedHeadGateFP8:
                         or gates.stride(0) < values.shape[1]):
                     raise ValueError("FP8 head gate operands differ from the prepared BF16 geometry")
                 args = (values, gates, output, self.fp8_scale, gates.stride(0))
-        launch_triton(_head_gate_fp8, self.compiled, args, self.grid, **self.options)
+        compiled = None if torch.compiler.is_compiling() else self.compiled
+        launch_triton(_head_gate_fp8, compiled, args, self.grid, **self.options)
         return output

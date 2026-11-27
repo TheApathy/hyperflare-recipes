@@ -1,10 +1,21 @@
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
-# Hyperflare Recipes
+# Hyperflare Recipes (Community Fork)
 
-Official model recipes, reusable PyTorch and b12x model components, and
-qualification drivers for preparing runtime cores served by
-[Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
+> **Community fork notice:** This repository (`TheApathy/hyperflare-recipes`) is a
+> community fork of [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes),
+> maintained alongside the companion fork
+> [`TheApathy/hyperflare-inference`](https://github.com/TheApathy/hyperflare-inference).
+> Notable additions in this fork include Blackwell SM120/SM121 fused Triton operators
+> (`PreparedRMSNormNVFP4`, `PreparedSharedExpertGate`, fused FP8/NVFP4 producers,
+> sparse-support maximal-coupling verification), NVFP4 DFlash2 draft body/head quantization,
+> Gemma-4 26B NVFP4 MoE support, packed verification for Qwen3.8 Flash, and UMA
+> preparation improvements.
+
+Model recipes, reusable PyTorch and b12x model components, and qualification drivers
+for preparing runtime cores served by
+[Hyperflare](https://github.com/TheApathy/hyperflare-inference)
+(upstream: [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference)) (Flare / Helios).
 
 ## Design principles
 
@@ -27,7 +38,7 @@ qualification drivers for preparing runtime cores served by
 
 ## Repository layout
 
-- `hyperflare_recipes/recipes/` — official model recipes (`deepseek4`,
+- `hyperflare_recipes/recipes/` — model recipes (`deepseek4`,
   `deepseek41`, `gemma4`, `glm53`, `inkling2` including `inkling2_mini`,
   `kimi3`, `kimi31`, `mimo_v2`, `minimax_m3`, `muse_spark`, `nemotron_h`,
   `qwen38`, `qwen38_dense`, `step5`).

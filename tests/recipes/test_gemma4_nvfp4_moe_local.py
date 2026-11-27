@@ -42,10 +42,11 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.frontend import prepare_frontend
 
 import os
-LOCAL_SUPER_GEMMA4 = Path(os.environ.get("FLARE_TEST_GEMMA4_26B_SNAPSHOT") or "/nonexistent/gemma4-26b")
+LOCAL_GEMMA4_26B = Path(os.environ.get("FLARE_TEST_GEMMA4_26B_SNAPSHOT") or "/nonexistent/gemma4-26b")
+_CUDA_GATE = not (torch.cuda.is_available() and os.environ.get("FLARE_RUN_CUDA_TESTS") == "1")
 
 
-def _supergemma4_26b_raw() -> dict:
+def _gemma4_26b_raw() -> dict:
     layer_types = ["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(30)]
     ignore = [
         "lm_head",
@@ -109,7 +110,7 @@ def _supergemma4_26b_raw() -> dict:
 
 
 def _tiny_moe_config(*, hidden: int = 32, inter: int = 16, experts: int = 4, top_k: int = 2) -> ModelConfig:
-    raw = _supergemma4_26b_raw()
+    raw = _gemma4_26b_raw()
     raw["text_config"].update(
         hidden_size=hidden,
         intermediate_size=inter,
@@ -139,9 +140,9 @@ def _write_minimal_safetensors(path: Path, tensors: dict[str, tuple[str, list[in
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + (b"\x00" * offset))
 
 
-@pytest.mark.skipif(not LOCAL_SUPER_GEMMA4.is_dir(), reason="local SuperGemma4-26B-abl-NVFP4 checkpoint absent")
-def test_local_supergemma4_config_manifest_and_frontend():
-    config = ModelConfig.load(LOCAL_SUPER_GEMMA4)
+@pytest.mark.skipif(not LOCAL_GEMMA4_26B.is_dir(), reason="local Gemma-4 26B NVFP4 checkpoint absent")
+def test_local_gemma4_26b_config_manifest_and_frontend():
+    config = ModelConfig.load(LOCAL_GEMMA4_26B)
     assert config.architecture == "Gemma4ForConditionalGeneration"
     assert config.hidden == 2816
     assert config.text["intermediate_size"] == 2112
@@ -153,7 +154,7 @@ def test_local_supergemma4_config_manifest_and_frontend():
     assert config.ple_dim == 0
     assert config.first_kv_shared_layer == 30
 
-    manifest = inspect_indexed_checkpoint(LOCAL_SUPER_GEMMA4)
+    manifest = inspect_indexed_checkpoint(LOCAL_GEMMA4_26B)
     assert manifest.index_path is None
     assert len(manifest.shards) == 1
     assert "model.language_model.embed_tokens.weight" in manifest.tensors
@@ -184,14 +185,14 @@ def test_local_supergemma4_config_manifest_and_frontend():
                 assert manifest.tensors[f"{base}.weight_scale"].dtype == "F8_E4M3"
                 assert manifest.tensors[f"{base}.weight_scale_2"].dtype == "F32"
 
-    frontend = prepare_frontend(LOCAL_SUPER_GEMMA4, eos_token_ids=[1, 106, 50])
+    frontend = prepare_frontend(LOCAL_GEMMA4_26B, eos_token_ids=[1, 106, 50])
     assert frontend["eos_token_ids"] == [1, 106, 50]
     assert frontend["tokenizer"]["bos_token"] == "<bos>"
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4])
 def test_unpinned_local_26b_directory_resolves_exact_rank_costs_and_assistant(tmp_path, monkeypatch, world_size):
-    (tmp_path / "config.json").write_text(json.dumps(_supergemma4_26b_raw()))
+    (tmp_path / "config.json").write_text(json.dumps(_gemma4_26b_raw()))
     _write_minimal_safetensors(
         tmp_path / "model.safetensors",
         {"model.language_model.norm.weight": ("BF16", [2816], 2816 * 2)},
@@ -239,11 +240,11 @@ def test_unpinned_local_26b_directory_resolves_exact_rank_costs_and_assistant(tm
         assert seen["config"].draft_checkpoint == "/hub/google/gemma-4-26B-A4B-it-assistant"
 
 
-@pytest.mark.skipif(not LOCAL_SUPER_GEMMA4.is_dir(), reason="local SuperGemma4-26B-abl-NVFP4 checkpoint absent")
-def test_local_supergemma4_directory_plan_fit_on_gb10():
-    resolved = resolve(str(LOCAL_SUPER_GEMMA4))
+@pytest.mark.skipif(not LOCAL_GEMMA4_26B.is_dir(), reason="local Gemma-4 26B NVFP4 checkpoint absent")
+def test_local_gemma4_26b_directory_plan_fit_on_gb10():
+    resolved = resolve(str(LOCAL_GEMMA4_26B))
     assert resolved.recipe is RECIPE
-    assert resolved.cached(LOCAL_SUPER_GEMMA4)
+    assert resolved.cached(LOCAL_GEMMA4_26B)
     gpu = planning.Gpu(0, "NVIDIA GB10", "GPU-0", 128 << 30, 120 << 30, (12, 1))
     params = replace(resolved.recipe.parameters, max_concurrency=4, speculation=None)
     plan = planning.fit(resolved.recipe, resolved.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
@@ -464,7 +465,7 @@ def _prepare_functional_moe(config, weights, tokens: int, device: torch.device):
     return moe, session
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(_CUDA_GATE, reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1")
 @pytest.mark.parametrize(
     "tokens,valid_tokens",
     [
@@ -517,7 +518,7 @@ def test_cuda_nvfp4_moe_parity_decode_and_prefill(tokens, valid_tokens):
         session.__exit__(None, None, None)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(_CUDA_GATE, reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1")
 @pytest.mark.parametrize("tokens", [8, 512])
 @torch.no_grad()
 def test_cuda_nvfp4_moe_graph_capture_zero_alloc_replay(tokens):
@@ -697,7 +698,7 @@ def _legacy_nvfp4_stage2_kernel(
     tl.store(routed_out + safe_pairs[:, None] * HIDDEN + n_offs[None, :], out, mask=m_mask[:, None] & n_mask[None, :])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(_CUDA_GATE, reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1")
 @pytest.mark.parametrize("tokens", [1, 8, 512, 4096])
 @torch.no_grad()
 def test_cuda_nvfp4_moe_microbenchmark_and_parity(tokens):

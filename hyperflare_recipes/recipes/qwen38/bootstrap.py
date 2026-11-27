@@ -364,6 +364,19 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
+def _draft_headers_sha256(snapshot):
+    if snapshot is None:
+        return None
+    path = Path(snapshot)
+    if not path.is_dir():
+        return None
+    if not ((path / "model.safetensors.index.json").is_file() or (path / "model.safetensors").is_file()):
+        return None
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    return inspect_indexed_checkpoint(path).headers_sha256
+
+
 def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
@@ -395,7 +408,11 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
             if draft_config is not None:
                 from .draft_config import REPOSITORY, REVISION as draft_revision
 
-                value["draft"].update(repository=REPOSITORY, revision=draft_revision, config=draft_config.text)
+                draft_info = dict(repository=REPOSITORY, revision=draft_revision, config=draft_config.text)
+                draft_headers = _draft_headers_sha256(config.draft_snapshot)
+                if draft_headers is not None:
+                    draft_info["headers"] = draft_headers
+                value["draft"].update(draft_info)
             if config.benchmark_selection is not None and config.benchmark_selection.selected_study_widths:
                 value["speculation_study_blocks"] = config.benchmark_selection.selected_study_widths
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -607,6 +624,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     columns=1024 * shard.world_size, ipc=ipc,
                 )
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
+    draft_headers = _draft_headers_sha256(config.draft_snapshot) if has_dflash else None
     session = preparation_session(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
         native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -617,6 +635,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "expert_scale_compression": config.expert_scale_compression,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"draft_headers": draft_headers} if draft_headers is not None else {}),
                    **({"draft_body_quantization": config.draft_body_quantization}
                       if config.draft_body_quantization is not None else {}),
                    **({"language_model_only": True} if config.language_model_only else {})},

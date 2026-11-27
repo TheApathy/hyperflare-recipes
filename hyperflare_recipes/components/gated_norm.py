@@ -47,7 +47,7 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, GateScale, EPS: t
     head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)[:, None]
     column = tl.arange(0, DIM)[None, :]
     mask = head < HEADS
-    offset = row * (HEADS * DIM) + head * DIM + column
+    offset = row.to(tl.int64) * (HEADS * DIM) + head * DIM + column
     hidden = tl.load(Hidden + offset, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(Gate + row.to(tl.int64) * gate_row_stride + head * DIM + column, mask=mask, other=0.0).to(tl.float32)
     if HAS_GATE_SCALE:
@@ -125,7 +125,7 @@ def _gated_rms_norm_tensor_fp8(Hidden, Gate, Weight, Output, Live, gate_row_stri
     head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)[:, None]
     column = tl.arange(0, DIM)[None, :]
     mask = head < HEADS
-    offset = row * (HEADS * DIM) + head * DIM + column
+    offset = row.to(tl.int64) * (HEADS * DIM) + head * DIM + column
     hidden = tl.load(Hidden + offset, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(Gate + row.to(tl.int64) * gate_row_stride + head * DIM + column, mask=mask, other=0.0).to(tl.float32)
     if HAS_GATE_SCALE:

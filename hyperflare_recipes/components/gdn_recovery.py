@@ -201,7 +201,11 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
 
 
 @triton.autotune(configs=[_FUSED_VERIFY_CONFIG], key=[])
-@triton.jit
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "mixed_stride", "a_stride", "b_stride", "state_stride", "slot_stride", "gate_stride",
+    ],
+)
 def _verify_gated(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output,
                   Delta, Keys, Decay, Queries, Beta, Gate, NormWeight, NumTokens,
                   mixed_stride, a_stride, b_stride, state_stride, slot_stride, gate_stride, GateScale,

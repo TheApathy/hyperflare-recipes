@@ -5,13 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hyperflare-recipes"
 version = "0.1.0"
-description = "Official model recipes and reusable b12x model components for Flare/Helios"
+description = "Model recipes and reusable b12x model components for Flare/Helios"
+readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "hyperflare_recipes/recipes/deepseek41/assets/LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "ignition[prepare]",
 ]
+
+[project.urls]
+Repository = "https://github.com/TheApathy/hyperflare-recipes"
+Upstream = "https://github.com/local-inference-lab/hyperflare-recipes"
+Runtime = "https://github.com/TheApathy/hyperflare-inference"
 
 [project.scripts]
 ignition = "hyperflare_recipes.cli:main"

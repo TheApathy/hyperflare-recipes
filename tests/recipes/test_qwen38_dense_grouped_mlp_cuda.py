@@ -30,9 +30,13 @@ def test_checkpoint_grouped_mlp_matches_separate_projections(rows, down_mode, ch
     from hyperflare_recipes.recipes.qwen38_dense.decoder import GroupedMLP, Projection
 
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
-    snapshot = (Path(os.environ.get("FLARE_QWEN38_DENSE_CHECKPOINT",
-        "/home/luke/models/Qwen3.8-27B-NVIDIA-NVFP4-QAD-MXFP8")) if checkpoint == "hybrid"
-        else resolve(checkpoint).snapshot(hub))
+    if checkpoint == "hybrid":
+        env_snapshot = os.environ.get("FLARE_QWEN38_DENSE_CHECKPOINT")
+        if not env_snapshot or not Path(env_snapshot).is_dir():
+            pytest.skip("requires FLARE_QWEN38_DENSE_CHECKPOINT pointing to a local hybrid checkpoint")
+        snapshot = Path(env_snapshot)
+    else:
+        snapshot = resolve(checkpoint).snapshot(hub)
     assert (snapshot / "config.json").is_file()
     manifest = inspect_indexed_checkpoint(snapshot)
     config = ModelConfig.load(snapshot)
