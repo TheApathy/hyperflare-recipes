@@ -181,7 +181,13 @@ class UnquantizedProjection:
                                          session=session), weight=weight,
                                        bias=None)),))
             return
-        query = bf16_gemv.query_from_call(source, weight, out=output, bias=bias)
+        query = bf16_gemv.query_from_call(
+            source,
+            weight,
+            out=output,
+            bias=bias,
+            deterministic_output=bool(getattr(session, "deterministic_output", False)),
+        )
         self.plan = bf16_gemv.plan(query)
         self.weight = weight
         self.bias = bias
@@ -246,6 +252,7 @@ class QuantizedProjection:
         if bias is not None and _overlap(output, bias):
             raise ValueError("projection output must not overlap bias")
 
+        deterministic_output = bool(getattr(session, "deterministic_output", False))
         if allow_bf16_atomic_reduction is None:
             allow_bf16_atomic_reduction = not isinstance(weight, MXFP8LinearWeight)
         elif type(allow_bf16_atomic_reduction) is not bool:
@@ -319,6 +326,7 @@ class QuantizedProjection:
                 raw_source, raw_weight, out=raw_output, alpha=enc_alpha,
                 ab_dtype="float4_e2m1fn", sf_dtype="float8_e4m3fn", sf_vec_size=16,
                 allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+                deterministic_output=deterministic_output,
             )
             if workspace is None or isinstance(workspace, ScratchArena):
                 query = replace(query, workspace_form="provided", workspace_nbytes=None)
@@ -438,7 +446,8 @@ class QuantizedProjection:
             query = blockscaled.query_from_call(raw_source, raw_weight, out=raw_output,
                 ab_dtype="float8_e4m3fn", sf_dtype="float8_e8m0fnu", sf_vec_size=32,
                 rhs_prefetch_ready=rhs_prefetch_ready,
-                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction)
+                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+                deterministic_output=deterministic_output)
             if isinstance(workspace, ScratchArena):
                 query = replace(query, workspace_form="provided", workspace_nbytes=None)
             self.plan = blockscaled.plan(query)
@@ -511,6 +520,7 @@ class QuantizedProjection:
             query = blockscaled.query_from_call(source, weight, out=output, activation_mode=activation_mode,
                                                source_activation=source_activation,
                                                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+                                               deterministic_output=deterministic_output,
                                                workspace=None if isinstance(workspace, ScratchArena) else workspace)
             if workspace is None or isinstance(workspace, ScratchArena):
                 query = replace(query, workspace_form="provided", workspace_nbytes=None)

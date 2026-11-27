@@ -114,8 +114,8 @@ class Qwen38Parameters(RecipeParameters):
         group="advanced options",
         boolean_optional=True,
         scope=ParameterScope.DEPLOYMENT,
-        help="use deterministic fixed-order FP32 MoE top-k reductions instead of BF16 atomic fused sums",
-        status_label=lambda v: "deterministic MoE reductions" if v else None,
+        help="use deterministic fixed-order FP32 MoE reductions and batch-invariant dense/norm/gate lowering across M",
+        status_label=lambda v: "deterministic batch-invariant execution" if v else None,
     )
 
     def validate(self, context: ParameterContext) -> None:

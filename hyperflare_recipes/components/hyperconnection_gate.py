@@ -26,7 +26,8 @@ class PreparedHyperconnectionGate:
         if remainder:
             raise ValueError("normalized width must contain complete residual streams")
         self.plan = hyperconnection_gate.plan(hyperconnection_gate.Query(
-            max_rows=rows, rank=rank, hidden_size=hidden, streams=streams))
+            max_rows=rows, rank=rank, hidden_size=hidden, streams=streams,
+            deterministic_output=bool(getattr(session, "deterministic_output", False))))
         self.weight, self.output, self.workspace = weight, output, workspace
 
         def benchmark(state):

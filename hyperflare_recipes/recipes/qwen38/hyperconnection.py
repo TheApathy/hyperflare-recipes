@@ -208,9 +208,16 @@ class PreparedHyperconnection:
         self.following = following
         caps = hc.Caps(device=self.scratch.normalized.device, max_tokens=self.tokens,
                        hidden_size=2560, streams=4, lowrank=self.lowrank)
-        plan = hc.plan(caps, invocation=FrozenMapping({"operation": "combine_norm",
-            "eps": following.eps, "zero_centered": False, "weight_dtype": "float32",
-            "output_mode": "provided"}))
+        combine_norm_invocation = {
+            "operation": "combine_norm",
+            "eps": following.eps,
+            "zero_centered": False,
+            "weight_dtype": "float32",
+            "output_mode": "provided",
+        }
+        if getattr(session, "deterministic_output", False):
+            combine_norm_invocation["deterministic_output"] = True
+        plan = hc.plan(caps, invocation=FrozenMapping(combine_norm_invocation))
         arguments = (priming_state, self.scratch.block_input, self.scratch.injection_logits,
                      following.norm_gain, self.scratch.gate_workspace,
                      following.scratch.normalized[:self.tokens])
