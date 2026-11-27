@@ -80,8 +80,11 @@ class PreparedMixedRound:
                 prompt_residual=self.prompt_decoder.residual_output, decode_residual=decode_residual)
             sample_rows = batch * width + 1
             full_scratch = owner.scratch.rows(self.packing.tokens, sample_rows)
-            injection = MixedEmbeddingInjection(self.packing, features, self.prompt_state,
-                full_scratch.embedding, scratch.prompt_gdn.output[:prefill])
+            injection = (
+                MixedEmbeddingInjection(self.packing, features, self.prompt_state,
+                    full_scratch.embedding, scratch.prompt_gdn.output[:prefill])
+                if features is not None else None
+            )
             self.decoder = PreparedDecoder(weights, full_scratch, state, cache, rotary, table, workspaces,
                 completion, frame, sequence, verification=True, embedding_injection=injection, **kwargs)
             self.prompt_sampler = PreparedSampling(full_scratch.logits[-1:], owner.requests,
@@ -167,11 +170,14 @@ class PreparedMixedRound:
         if self.enabled:
             result = self.round.run(packing.decode, packing)
         else:
-            errors = self.decoder.embedding_injection.validate_runtime(packing)
+            errors = (
+                None if self.decoder.embedding_injection is None
+                else self.decoder.embedding_injection.validate_runtime(packing)
+            )
             prompt = self.prompt_state.begin_runtime(packing.prompt)
             decode = self.decoder.state.decode.begin_runtime(packing.decode)
             runtime = self.decoder.state.combine_runtime(packing, prompt, decode)
-            runtime.injection_errors = (errors, packing)
+            runtime.injection_errors = None if errors is None else (errors, packing)
             _, logits, auxiliary, _ = self.decoder(runtime)
             b = packing.batch
             self.decode_sampler.run(logits[:b], slots=packing.decode.row_slot_ids[:b],
@@ -203,10 +209,13 @@ class DecodeTarget:
 
     def __call__(self, decode, packing):
         state = self.forward.state
-        errors = self.forward.embedding_injection.validate_runtime(packing)
+        errors = (
+            None if self.forward.embedding_injection is None
+            else self.forward.embedding_injection.validate_runtime(packing)
+        )
         prompt = state.prompt.begin_runtime(packing.prompt)
         runtime = state.combine_runtime(packing, prompt, decode)
-        runtime.injection_errors = (errors, packing)
+        runtime.injection_errors = None if errors is None else (errors, packing)
         hidden, logits, auxiliary, records = self.forward(runtime)
         b = packing.batch * packing.width
         self.prompt_sampler.run(logits[b:], slots=packing.prompt.row_slot_ids[:1],

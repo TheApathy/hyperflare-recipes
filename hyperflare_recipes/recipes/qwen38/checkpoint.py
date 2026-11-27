@@ -63,6 +63,7 @@ class CheckpointManifest(IndexedCheckpoint):
             "frontend_assets": {
                 name: {"path": str(self.snapshot / name), "sha256": self.metadata_sha256[name]}
                 for name in qwen38.FRONTEND_SHA256
+                if name in self.metadata_sha256
             },
             "headers_sha256": self.headers_sha256,
             "tensor_count": len(self.tensors),
@@ -110,37 +111,56 @@ class CheckpointManifest(IndexedCheckpoint):
         }
 
 
-def _validate_config(config: dict) -> None:
+def _validate_config(config: dict, *, language_model_only: bool = False) -> None:
     if (
         config.get("architectures") != [qwen38.ARCHITECTURE]
         or config.get("model_type") != "qwen4_exp"
     ):
         raise CheckpointError(f"expected architecture {qwen38.ARCHITECTURE}")
-    for section, expected in (
+    try:
+        actual_quant = quantized_layers(config)
+    except ValueError as exc:
+        raise CheckpointError(str(exc)) from exc
+    ple_quant_key = f"{qwen38.PLE_PREFIX}.ngram_embedding"
+    expected_ple_quant = {"quant_algo": "NVFP4", "group_size": 16}
+    sections = (("text_config", qwen38.TEXT_GEOMETRY),) if language_model_only else (
         ("text_config", qwen38.TEXT_GEOMETRY), ("vision_config", qwen38.VISION_GEOMETRY)
-    ):
+    )
+    for section, expected in sections:
         actual = config.get(section)
         if not isinstance(actual, dict):
             raise CheckpointError(f"missing {section}")
         for field, value in expected.items():
-            if actual.get(field) != value:
+            observed = actual.get(field)
+            if (
+                section == "text_config"
+                and field == "ple_embedding_dtype"
+                and observed is None
+                and actual_quant.get(ple_quant_key) == expected_ple_quant
+            ):
+                continue
+            if observed != value:
                 raise CheckpointError(
-                    f"{section}.{field}: expected {value!r}, got {actual.get(field)!r}"
+                    f"{section}.{field}: expected {value!r}, got {observed!r}"
                 )
     expected_layers = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(48)]
     if config["text_config"].get("layer_types") != expected_layers:
         raise CheckpointError(
             "text_config.layer_types: expected 36 GDN and 12 interleaved sparse-attention layers"
         )
+    actual = (
+        {name: entry for name, entry in actual_quant.items() if not name.startswith("model.visual.")}
+        if language_model_only
+        else actual_quant
+    )
     try:
-        actual = quantized_layers(config)
-        expected = qwen38.expected_quantization()
+        expected = qwen38.expected_quantization(language_model_only=language_model_only)
         for name, recipe in expected.items():
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
                 if name.startswith("mtp.") and fmt == "nvfp4_csf":
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
-            elif name == f"{qwen38.PLE_PREFIX}.ngram_embedding":
+            elif name == ple_quant_key:
                 if actual.get(name) != recipe:
                     raise CheckpointError(
                         f"quantized_layers.{name}: expected {recipe!r}, got {actual.get(name)!r}"
@@ -158,9 +178,14 @@ def _validate_config(config: dict) -> None:
         raise CheckpointError(f"unmapped quantization entry: {min(extra)}")
 
 
-def _validate_tensors(tensors: Mapping[str, TensorMetadata], quantization=None) -> None:
-    unmatched = set(tensors)
-    for name, dtype, shape in qwen38.expected_tensors(quantization):
+def _validate_tensors(
+    tensors: Mapping[str, TensorMetadata], quantization=None, *, language_model_only: bool = False
+) -> None:
+    unmatched = {
+        name for name in tensors
+        if not (language_model_only and name.startswith("model.visual."))
+    }
+    for name, dtype, shape in qwen38.expected_tensors(quantization, language_model_only=language_model_only):
         tensor = tensors.get(name)
         if tensor is None:
             raise CheckpointError(f"missing required tensor: {name}")
@@ -189,12 +214,20 @@ def _validate_tensors(tensors: Mapping[str, TensorMetadata], quantization=None) 
         raise CheckpointError(f"unmapped tensor: {min(unmatched)}")
 
 
-def _inspect_frontend_assets(snapshot: Path) -> dict[str, str]:
+def _inspect_frontend_assets(
+    snapshot: Path, *, strict: bool = True, language_model_only: bool = False
+) -> dict[str, str]:
     fingerprints = {}
     for name, expected in qwen38.FRONTEND_SHA256.items():
-        with (snapshot / name).open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-        if digest != expected:
+        path = snapshot / name
+        if not strict and language_model_only and name == "preprocessor_config.json" and not path.is_file():
+            continue
+        try:
+            with path.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+        except OSError as exc:
+            raise CheckpointError(f"missing required frontend asset: {name}") from exc
+        if strict and digest != expected:
             raise CheckpointError(
                 f"{name}: SHA256 does not match reference revision {qwen38.REVISION}"
             )
@@ -202,16 +235,27 @@ def _inspect_frontend_assets(snapshot: Path) -> dict[str, str]:
     return fingerprints
 
 
-def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
+def inspect_qwen38_checkpoint(
+    snapshot: str | Path,
+    *,
+    language_model_only: bool = False,
+    strict_frontend_hashes: bool = True,
+) -> CheckpointManifest:
     """Validate model geometry and declared storage; tensor payloads are not read.
 
     The returned shard_paths and index_path can be passed to b12x's weight
     session. Exclude mtp.* while routing the remaining tensors into the recipe.
-    File paths remain caller-owned and must not change between inspection and
-    loading. The loader must perform its own range and source-lifetime checks.
+    When ``language_model_only`` is true, ``model.visual.*`` quantization and
+    tensor validation are skipped. When ``strict_frontend_hashes`` is false,
+    frontend assets are fingerprinted without requiring exact matches against
+    the pinned Hugging Face reference revision. File paths remain caller-owned
+    and must not change between inspection and loading. The loader must perform
+    its own range and source-lifetime checks.
     """
     snapshot = Path(snapshot).expanduser().absolute()
-    metadata = _inspect_frontend_assets(snapshot)
+    metadata = _inspect_frontend_assets(
+        snapshot, strict=strict_frontend_hashes, language_model_only=language_model_only
+    )
 
     def read_json(name):
         raw = (snapshot / name).read_bytes()
@@ -219,12 +263,12 @@ def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
         return _parse_json(raw, name)
 
     config = read_json("config.json")
-    _validate_config(config)
+    _validate_config(config, language_model_only=language_model_only)
     index = read_json("model.safetensors.index.json")
     generation = read_json("generation_config.json")
     indexed = _inspect_indexed_checkpoint(snapshot, index)
     tensors, shards = indexed.tensors, indexed.shards
-    _validate_tensors(tensors, quantized_layers(config))
+    _validate_tensors(tensors, quantized_layers(config), language_model_only=language_model_only)
     header_digest = hashlib.sha256()
     for shard in shards:
         header_digest.update(shard.path.encode() + b"\0" + bytes.fromhex(shard.header_sha256))

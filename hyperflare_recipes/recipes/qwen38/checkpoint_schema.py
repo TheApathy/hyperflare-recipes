@@ -77,7 +77,7 @@ def require_transformers_version(purpose):
         raise RuntimeError(f"{purpose} requires Transformers {TRANSFORMERS_VERSION}, found {installed}")
 
 
-def expected_quantization():
+def expected_quantization(*, language_model_only: bool = False):
     entries = {}
     for i in range(48):
         prefix = f"{TEXT_PREFIX}.layers.{i}"
@@ -96,13 +96,14 @@ def expected_quantization():
     entries[f"{PLE_PREFIX}.ngram_embedding"] = {"quant_algo": "NVFP4", "group_size": 16}
     for prefix in ("mtp.layers.0.mlp.experts", EXCLUDED_QUANTIZATION_ALIAS):
         entries[prefix] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
-    for i in range(27):
-        for proj in ("proj", "qkv"):
-            entries[f"model.visual.blocks.{i}.attn.{proj}"] = {"quant_algo": "MXFP8", "group_size": 32}
+    if not language_model_only:
+        for i in range(27):
+            for proj in ("proj", "qkv"):
+                entries[f"model.visual.blocks.{i}.attn.{proj}"] = {"quant_algo": "MXFP8", "group_size": 32}
+            for proj in ("linear_fc1", "linear_fc2"):
+                entries[f"model.visual.blocks.{i}.mlp.{proj}"] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
         for proj in ("linear_fc1", "linear_fc2"):
-            entries[f"model.visual.blocks.{i}.mlp.{proj}"] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
-    for proj in ("linear_fc1", "linear_fc2"):
-        entries[f"model.visual.merger.{proj}"] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+            entries[f"model.visual.merger.{proj}"] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
     return entries
 
 
@@ -181,7 +182,7 @@ def _mlp(prefix, *, mtp=False, quantization=None):
             yield from _linear(f"{prefix}.experts.{expert}.{proj}", rows, columns, expert_quant)
 
 
-def expected_tensors(quantization=None):
+def expected_tensors(quantization=None, *, language_model_only: bool = False):
     """Yield every required stored tensor; None marks the CSF exception count."""
     yield from _linear("lm_head", 248320, 2560)
     yield from _linear(f"{TEXT_PREFIX}.embed_tokens", 248320, 2560)
@@ -220,26 +221,27 @@ def expected_tensors(quantization=None):
         yield f"{prefix}.weight", "U8", (2500012, 80)
         yield f"{prefix}.weight_scale", "F8_E4M3", (2500012, 10)
 
-    for i in range(27):
-        prefix = f"model.visual.blocks.{i}"
-        for name, rows, columns, quant in (
-            ("attn.proj", 1152, 1152, "MXFP8"), ("attn.qkv", 3456, 1152, "MXFP8"),
-            ("mlp.linear_fc1", 4304, 1152, "W4A16_NVFP4"),
-            ("mlp.linear_fc2", 1152, 4304, "W4A16_NVFP4"),
-        ):
-            yield from _linear(f"{prefix}.{name}", rows, columns, quant, quantization=quantization)
-            yield f"{prefix}.{name}.bias", "BF16", (rows,)
-        for norm in ("norm1", "norm2"):
-            for field in ("weight", "bias"):
-                yield f"{prefix}.{norm}.{field}", "BF16", (1152,)
-    for name, rows in (("linear_fc1", 4608), ("linear_fc2", 2560)):
-        yield from _linear(f"model.visual.merger.{name}", rows, 4608, "W4A16_NVFP4", quantization=quantization)
-        yield f"model.visual.merger.{name}.bias", "BF16", (rows,)
-    for field in ("weight", "bias"):
-        yield f"model.visual.merger.norm.{field}", "BF16", (1152,)
-    yield "model.visual.patch_embed.proj.weight", "BF16", (1152, 3, 2, 16, 16)
-    yield "model.visual.patch_embed.proj.bias", "BF16", (1152,)
-    yield "model.visual.pos_embed.weight", "BF16", (2304, 1152)
+    if not language_model_only:
+        for i in range(27):
+            prefix = f"model.visual.blocks.{i}"
+            for name, rows, columns, quant in (
+                ("attn.proj", 1152, 1152, "MXFP8"), ("attn.qkv", 3456, 1152, "MXFP8"),
+                ("mlp.linear_fc1", 4304, 1152, "W4A16_NVFP4"),
+                ("mlp.linear_fc2", 1152, 4304, "W4A16_NVFP4"),
+            ):
+                yield from _linear(f"{prefix}.{name}", rows, columns, quant, quantization=quantization)
+                yield f"{prefix}.{name}.bias", "BF16", (rows,)
+            for norm in ("norm1", "norm2"):
+                for field in ("weight", "bias"):
+                    yield f"{prefix}.{norm}.{field}", "BF16", (1152,)
+        for name, rows in (("linear_fc1", 4608), ("linear_fc2", 2560)):
+            yield from _linear(f"model.visual.merger.{name}", rows, 4608, "W4A16_NVFP4", quantization=quantization)
+            yield f"model.visual.merger.{name}.bias", "BF16", (rows,)
+        for field in ("weight", "bias"):
+            yield f"model.visual.merger.norm.{field}", "BF16", (1152,)
+        yield "model.visual.patch_embed.proj.weight", "BF16", (1152, 3, 2, 16, 16)
+        yield "model.visual.patch_embed.proj.bias", "BF16", (1152,)
+        yield "model.visual.pos_embed.weight", "BF16", (2304, 1152)
 
     for proj in ("fc_embedding", "fc_hidden"):
         yield from _linear(f"mtp.{proj}", 2560, 2560)

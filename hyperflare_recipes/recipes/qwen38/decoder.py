@@ -80,18 +80,21 @@ def planned_weight_load_bytes(
     *,
     expert_scale_compression: str | None = None,
     sm103: bool = False,
+    language_model_only: bool = False,
 ) -> int:
     """Estimate the rank-local CUDA bytes required to load model weights.
 
     When CSF scales remain compressed on SM120/121, only one shared layer-sized
     scale expansion buffer is allocated transiently instead of expanding all 48
-    routed-expert layers.
+    routed-expert layers. When ``language_model_only`` is true, ``vision``
+    tensors are excluded from the load budget.
     """
     if expert_scale_compression not in (None, "csf"):
         raise ValueError("Qwen3.8 expert scale compression must be None or 'csf'")
+    excluded = ("mtp", "ple_tables", "vision") if language_model_only else ("mtp", "ple_tables")
     stored = sum(
         tensor.nbytes for tensor in manifest.tensors.values()
-        if tensor.component not in ("mtp", "ple_tables")
+        if tensor.component not in excluded
     )
     csf_stored = sum(
         tensor.nbytes for name, tensor in manifest.tensors.items()
@@ -124,7 +127,7 @@ class ModelWeights:
 
     tree: torch.nn.Module
     layers: tuple[DecoderLayerWeights, ...]
-    vision: VisionWeights
+    vision: VisionWeights | None
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
 
@@ -133,7 +136,8 @@ class ModelWeights:
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
-             expert_scale_compression: str | None = None) -> ModelWeights:
+             expert_scale_compression: str | None = None,
+             language_model_only: bool = False) -> ModelWeights:
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen3.8 expert scale compression must be None or 'csf'")
         device = torch.device(device)
@@ -149,6 +153,7 @@ class ModelWeights:
         free_bytes, _ = device_memory_info(device)
         required = planned_weight_load_bytes(
             manifest, shard, expert_scale_compression=expert_scale_compression, sm103=sm103,
+            language_model_only=language_model_only,
         )
         # Additional layouts, state, graph memory, and cache pages are planned separately.
         if free_bytes < required:
@@ -166,7 +171,8 @@ class ModelWeights:
         )
         layers = []
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
-                              force_moe_decode_a16=force_moe_decode_a16) as loader:
+                              force_moe_decode_a16=force_moe_decode_a16,
+                              language_model_only=language_model_only) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
@@ -229,7 +235,7 @@ class ModelWeights:
             parameters(tuple(f"{prefix}.{name}" for name in
                 ("key_proj.weight", "value_proj.weight", "conv1d.weight", "norm_key.weight",
                  "norm_query.weight", "norm_conv.weight")))
-            vision = VisionWeights.load(tree.model.visual, loader)
+            vision = None if language_model_only else VisionWeights.load(tree.model.visual, loader)
         torch.cuda.synchronize(device)
         return cls(tree, tuple(layers), vision,
                    allocated_tensor_bytes(device) - before, shard)

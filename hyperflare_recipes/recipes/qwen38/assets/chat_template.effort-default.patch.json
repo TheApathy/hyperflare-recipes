@@ -1,0 +1,13 @@
+{
+  "source": {
+    "repository": "Qwen/Qwen3.8-Flash-Next",
+    "revision": "effort-default",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "650a598c634ad303dd4ecbd3c0b320116fa9a930d9eaaf04b25bddeef0f249e1",
+  "result_sha256": "3b3e332d6e0dbaa3225fed0862b966b790b2a8e225f192a2a5a1a14412793f48",
+  "insertions": [
+    5057,
+    8692
+  ]
+}

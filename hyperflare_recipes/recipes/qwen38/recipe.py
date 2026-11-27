@@ -86,6 +86,16 @@ class Qwen38Parameters(RecipeParameters):
         help="shard hyperconnection bottlenecks across TP ranks with BF16 gate-logit reduction",
         status_label=lambda v: "BF16 sharded hyperconnections" if v else None,
     )
+    draft_checkpoint: str | None = param(
+        None,
+        flag="--draft-checkpoint",
+        group="speculative decoding",
+        metavar="PATH",
+        scope=ParameterScope.DEPLOYMENT,
+        requires_speculation=True,
+        default_label="pinned draft repository",
+        help="local directory containing a DFlash2 draft checkpoint instead of downloading the pinned revision",
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -107,6 +117,14 @@ class Qwen38Parameters(RecipeParameters):
             or self.draft_quantization.draft_head_quantization is not None
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+        if self.draft_checkpoint is not None:
+            if self.speculation is None or self.speculation.method != "dflash2":
+                raise UsageError("--draft-checkpoint requires --speculative-method dflash2")
+            draft_path = Path(self.draft_checkpoint).expanduser()
+            if not draft_path.is_dir():
+                raise UsageError(f"--draft-checkpoint directory does not exist: {self.draft_checkpoint}")
+            if not (draft_path / "config.json").is_file():
+                raise UsageError(f"--draft-checkpoint lacks config.json: {self.draft_checkpoint}")
 
     def validate_for_benchmark(self, settings, context: ParameterContext) -> None:
         super().validate_for_benchmark(settings, context)
@@ -152,25 +170,30 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     speculation = plan.speculation
     draft_snapshot = None
     if speculation is not None and speculation.method == "dflash2":
-        from huggingface_hub import snapshot_download
-        from .draft_config import REPOSITORY, REVISION
+        if plan.parameters.draft_checkpoint is not None:
+            draft_snapshot = Path(plan.parameters.draft_checkpoint).expanduser().resolve()
+        else:
+            from huggingface_hub import snapshot_download
+            from .draft_config import REPOSITORY, REVISION as DRAFT_REVISION
 
-        draft_snapshot = Path(snapshot_download(
-            REPOSITORY, revision=REVISION, cache_dir=plan.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
-        ))
+            draft_snapshot = Path(snapshot_download(
+                REPOSITORY, revision=DRAFT_REVISION, cache_dir=plan.hub_cache,
+                allow_patterns=("config.json", "model.safetensors"),
+            ))
     selection = plan.benchmark_selection
     kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
     if selection is not None:
         kwargs["parameters"] = replace(kwargs["parameters"], max_concurrency=selection.max_batch)
+    strict_frontend = plan.checkpoint.repository == MODEL_ID and plan.checkpoint.revision == REVISION
     config = PreparationConfig(
         **kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         benchmark_selection=selection,
         draft_snapshot=draft_snapshot,
+        strict_frontend_hashes=strict_frontend,
     )
     if plan.world_size == 1:
         storage = {} if core_storage is None else {"core_storage": core_storage}
@@ -228,7 +251,7 @@ RECIPE = Recipe(
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     ),

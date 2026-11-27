@@ -140,15 +140,20 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
-    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False, **kwargs):
+    def __init__(
+        self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
+        language_model_only=False, **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
+        self.language_model_only = language_model_only
 
     def _selected_names(self):
+        excluded = ("mtp", "ple_tables", "vision") if self.language_model_only else ("mtp", "ple_tables")
         return {
             name for name, tensor in self.manifest.tensors.items()
-            if tensor.component not in ("mtp", "ple_tables")
+            if tensor.component not in excluded
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 

@@ -87,10 +87,21 @@ def _default_parameters() -> Qwen38Parameters:
         max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=None,
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     )
+
+
+def _chat_template_asset(snapshot: Path) -> dict:
+    """Annotate the checkpoint's chat template using the matching bundled patch."""
+    source = (Path(snapshot) / "chat_template.jinja").read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    assets_dir = Path(__file__).with_name("assets")
+    for patch_path in sorted(assets_dir.glob("chat_template*.patch.json")):
+        if json.loads(patch_path.read_text())["source_sha256"] == digest:
+            return annotated_template_asset(source, patch_path)
+    return annotated_template_asset(source, assets_dir / "chat_template.patch.json")
 
 
 def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
@@ -110,6 +121,7 @@ class PreparationConfig(BasePreparationConfig):
     pages: int | None = None
     benchmark_selection: BenchmarkSelection | None = None
     draft_snapshot: Path | None = None
+    strict_frontend_hashes: bool = True
 
     @property
     def native_dense_activations(self) -> bool:
@@ -208,6 +220,12 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("stream_overlap must be a boolean")
         if type(self.mixed_prefill) is not bool:
             raise TypeError("mixed_prefill must be a boolean")
+        if type(self.language_model_only) is not bool:
+            raise TypeError("language_model_only must be a boolean")
+        if type(self.strict_frontend_hashes) is not bool:
+            raise TypeError("strict_frontend_hashes must be a boolean")
+        if self.language_model_only and self.image_concurrency:
+            raise ValueError("language_model_only requires zero image concurrency")
         world_size = 1 if self.devices is None else len(self.devices)
         minimum_snapshot = (RECIPE.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
             if self.mtp and self.speculative_method == "dflash2" else
@@ -350,6 +368,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
             force_moe_decode_a16=config.force_moe_decode_a16,
             shard_hyperconnections=config.shard_hyperconnections,
             expert_scale_compression=config.expert_scale_compression)
+        if config.language_model_only:
+            value["language_model_only"] = True
         value["draft"] = None
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,
@@ -434,13 +454,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             progress(message)
 
     config = PreparationConfig() if config is None else config
+    has_vision = not config.language_model_only
     shard = TensorParallelShard(rank, 1 if config.devices is None else len(config.devices))
     if (shard.world_size > 1) != (group is not None):
         raise ValueError("tensor parallel preparation requires an established control group")
     device = torch.device("cuda", config.device if config.devices is None else config.devices[rank])
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_qwen38_checkpoint(snapshot)
+        inspect_kwargs = {}
+        if config.language_model_only:
+            inspect_kwargs["language_model_only"] = True
+        if not config.strict_frontend_hashes:
+            inspect_kwargs["strict_frontend_hashes"] = False
+        manifest = inspect_qwen38_checkpoint(snapshot, **inspect_kwargs)
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
@@ -448,7 +474,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
         force_moe_decode_a16=config.force_moe_decode_a16,
-        expert_scale_compression=config.expert_scale_compression)
+        expert_scale_compression=config.expert_scale_compression,
+        language_model_only=config.language_model_only)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -471,6 +498,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         draft_config = load_draft_config(config.draft_snapshot)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                           progress=progress, online_mxfp8=config.online_mxfp8)
+        if torch.cuda.get_device_properties(device).is_integrated:
+            from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+            from ignition.preparation.host_memory import release_page_cache
+
+            release_page_cache(inspect_indexed_checkpoint(config.draft_snapshot).shard_paths)
         from .dflash import draft_embedding as rank_draft_embedding
 
         draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
@@ -565,7 +597,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "expert_scale_compression": config.expert_scale_compression,
                    "speculative_method": config.speculative_method,
-                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization},
+                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"language_model_only": True} if config.language_model_only else {})},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs, studies, observers = {}, {}, None
@@ -608,13 +641,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             from ignition.components.readiness import ReadinessTimings
             table.timings = ReadinessTimings.allocate(frame, 1)
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
-            features = VisionFeatureState.allocate(device, capacity=slots, image_slots=config.image_concurrency,
-                feature_slot=inputs.vision_feature_slot)
-            vision_inputs = VisionInputs.allocate(device)
+            features = (
+                VisionFeatureState.allocate(device, capacity=slots, image_slots=config.image_concurrency,
+                    feature_slot=inputs.vision_feature_slot)
+                if has_vision else None
+            )
+            vision_inputs = VisionInputs.allocate(device) if has_vision else None
             vision_scratch = {}
             buffers = {**inputs.buffers(), **table.buffers(), **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
                 **{f"state_{name}": getattr(transfer, name) for name in transfer.__dataclass_fields__},
-                **{name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__},
+                **({} if vision_inputs is None else {name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__}),
                 "frame_index": frame, "submission_sequence": sequence, **completion.buffers(),
                 "sampling_grammar_mask": requests.grammar_mask, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
             functions, signatures, decoders, owners = {}, {}, [], []
@@ -660,7 +696,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         prefill_sizes = config.prefill_capacities
         batch_sizes = config.batch_capacities
         prefill_only = False
-        vision_capacities = (16384, 4096, 1024, 256)
+        vision_capacities = (16384, 4096, 1024, 256) if has_vision else ()
         if config.benchmark_selection is not None:
             prefill_sizes = config.benchmark_selection.prefill_capacities(config.prefill_chunk_size)
             batch_sizes = config.benchmark_selection.batches
@@ -693,26 +729,31 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                                   prefill_capacity=prefill_capacity, packed_token_capacity=packed)
                 stage.update(advance=1)
 
-            vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
-            for capacity in vision_capacities:
-                s = vision_scratch[capacity] = VisionScratch.allocate(capacity, device)
-                handoff = PreparedVisionHandoff(vision_inputs, features, requests, s.output, completion, frame, sequence,
-                                               pixels=s.patches)
-                handoff.prepare()
-                with torch.device("meta"):
-                    module = Qwen4ExpVisionModel(weights.tree.config.vision_config)
-                module.eval().requires_grad_(False)
-                encoder = PreparedVision(module, s, handoff.metadata, weights.vision, session=session,
-                    name=f"vision{capacity}", projection_workspace=workspaces,
-                    attention_workspace=workspaces)
-                handoff.functional()
-                encoder.functional(session=session)
-                add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
-                owners.extend((handoff, encoder))
+            if vision_capacities:
+                vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
+                for capacity in vision_capacities:
+                    s = vision_scratch[capacity] = VisionScratch.allocate(capacity, device)
+                    handoff = PreparedVisionHandoff(vision_inputs, features, requests, s.output, completion, frame, sequence,
+                                                   pixels=s.patches)
+                    handoff.prepare()
+                    with torch.device("meta"):
+                        module = Qwen4ExpVisionModel(weights.tree.config.vision_config)
+                    module.eval().requires_grad_(False)
+                    encoder = PreparedVision(module, s, handoff.metadata, weights.vision, session=session,
+                        name=f"vision{capacity}", projection_workspace=workspaces,
+                        attention_workspace=workspaces)
+                    handoff.functional()
+                    encoder.functional(session=session)
+                    add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
+                    owners.extend((handoff, encoder))
 
+            base_input_fields = tuple(
+                name for name in inputs.buffers()
+                if has_vision or name not in ("vision_token_indices", "vision_feature_slot")
+            )
             for enabled in graph_modes:
                 suffix = "-no-mtp" if config.mtp and not enabled else ""
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                forward_fields = (*base_input_fields, "sampling_grammar_mask",
                                   *(("draft_page_tables",) if enabled and has_mtp else ()))
                 modes = prefill_modes(prefill_sizes,
                     () if enabled or prefill_only else reversed(batch_sizes), scoring)
@@ -730,7 +771,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                 maintain_draft_state=enabled and has_mtp)
                             s = scratch.rows(capacity, rows)
                             injection = None
-                            if mode == "prefill":
+                            if mode == "prefill" and features is not None:
                                 injection = PreparedEmbeddingInjection(features, requests, inputs.vision_token_indices[:capacity],
                                     inputs.row_slot_ids, inputs.row_generations, inputs.query_lengths, inputs.live_rows,
                                     s.embedding, rows=rows)
@@ -774,7 +815,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
 
             if speculation is not None:
                 if round_shapes:
-                    forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                    forward_fields = (*base_input_fields, "sampling_grammar_mask",
                                       *(("draft_page_tables",) if has_mtp else ()))
                     fields = (*forward_fields, *(name for name in speculation.buffers() if name != "draft_page_tables"))
                     for batch, width, packed in sorted(round_shapes, key=lambda shape: (shape[2], shape[0]), reverse=True):
@@ -808,7 +849,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     operation = PreparedMixedRound(mixed_owner, batch, width, prefill, name,
                         scratch=mixed_scratch, features=features, enabled=enabled)
                     operation.functional(session=session)
-                    fields = (*inputs.buffers(), "sampling_grammar_mask",
+                    fields = (*base_input_fields, "sampling_grammar_mask",
                               *(speculation.buffers() if enabled else ()))
                     add(name, operation, "mixed", batch, width, fields, enabled=enabled, prefill_capacity=prefill)
                     decoders.append(operation.decoder)
@@ -818,7 +859,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             admission_fields = tuple(admission.__dataclass_fields__)
             for enabled in graph_modes:
                 suffix = "-no-mtp" if config.mtp and not enabled else ""
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                forward_fields = (*base_input_fields, "sampling_grammar_mask",
                                   *(("draft_page_tables",) if enabled and has_mtp else ()))
                 for capacity in reversed(batch_sizes):
                     if not prefill_only:
@@ -965,7 +1006,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_method=config.speculative_method,
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
                 speculative_fixed_width=config.speculative_fixed_width)
-        hashes = {"tokenizer": ("tokenizer.json", FRONTEND_SHA256["tokenizer.json"])}
+        hashes = {"tokenizer": ("tokenizer.json", manifest.metadata_sha256.get("tokenizer.json", FRONTEND_SHA256["tokenizer.json"]))}
         active_cache = final_cache or cache
         cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
             tokens_per_record=4 if name == "compressed_k_cache" else 1)
@@ -975,14 +1016,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         server_config = {"model_id": MODEL_ID, "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
-            "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_profile="qwen"),
+            "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044],
+                                         image_profile="qwen" if has_vision else None),
             "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
             "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions),
             "assets": {name: {"path": str((manifest.snapshot / filename).resolve()), "sha256": digest}
                        for name, (filename, digest) in hashes.items()}}
-        server_config["assets"]["chat_template"] = annotated_template_asset(
-            (manifest.snapshot / "chat_template.jinja").read_bytes(),
-            Path(__file__).with_name("assets") / "chat_template.patch.json")
+        server_config["assets"]["chat_template"] = _chat_template_asset(manifest.snapshot)
         if speculation is not None and round_shapes:
             server_config.update(speculative_widths=config.speculative_widths,
                 speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
