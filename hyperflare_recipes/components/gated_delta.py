@@ -531,7 +531,11 @@ class PreparedGDN:
                 value_heads=self.value_heads,
                 checkpoint_export=checkpoint_export,
                 null_state_index=0,
-                recurrence_policy="auto",
+                recurrence_policy=(
+                    "sequential_k1"
+                    if getattr(session, "deterministic_output", False)
+                    else "auto"
+                ),
             )
             q, k, v = scratch.convolved_qkv.split((2048 // world_size, 2048 // world_size, 6144 // world_size), dim=-1)
             args = dict(

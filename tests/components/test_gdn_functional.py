@@ -594,6 +594,15 @@ def test_prepared_gdn_prefill_uses_auto_recurrence_policy(monkeypatch, checkpoin
     assert captured[0].max_tokens == 64
     assert captured[0].key_heads == 16 and captured[0].value_heads == 48
 
+    captured.clear()
+    gated_delta.PreparedGDN(
+        module, projections, source, scratch, state, metadata,
+        mode="prefill", session=SimpleNamespace(deterministic_output=True),
+        name="gdn.prefill", checkpoint_export=checkpoint_export,
+    )
+    assert len(captured) == 1
+    assert captured[0].recurrence_policy == "sequential_k1"
+
 
 @pytest.mark.parametrize("pack_ba", [False, True])
 def test_unfused_gdn_scratch_shares_contiguous_buffers_without_per_layer_copies(pack_ba):
