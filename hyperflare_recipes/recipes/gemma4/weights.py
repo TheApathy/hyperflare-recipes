@@ -162,7 +162,16 @@ class ModelWeights:
     draft: DraftWeights | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard: TensorParallelShard = TensorParallelShard(0, 1), progress=None, draft_checkpoint=None):
+    def load(
+        cls,
+        manifest,
+        device,
+        *,
+        shard: TensorParallelShard = TensorParallelShard(0, 1),
+        progress=None,
+        draft_checkpoint=None,
+        lm_head_quantization=None,
+    ):
         config = ModelConfig.load(manifest.snapshot)
         if draft_checkpoint is not None:
             config = replace(config, draft=DraftConfig.load(draft_checkpoint, config))
@@ -185,6 +194,14 @@ class ModelWeights:
                 record_numeric_tensor(head)
             if _linear_shape(head) != (local_vocab, config.hidden):
                 raise ValueError("Gemma 4 vocabulary projection shape differs from the model")
+            if lm_head_quantization == "int8-block32":
+                from hyperflare_recipes.components.int8_projection import int8_block32_lm_head
+
+                if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
+                    raise ValueError(
+                        "INT8 block-32 LM head conversion requires BF16 checkpoint vocabulary weights"
+                    )
+                head = int8_block32_lm_head(head)
             ple = loader.load_ple() if config.ple_dim > 0 else None
             layers = tuple(loader.load_layer(index) for index in range(config.num_layers))
         draft = (

@@ -14,11 +14,14 @@ from ignition.declaration import (
     Recipe,
     SamplingDefaults,
 )
+from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -30,6 +33,42 @@ class Gemma4Parameters(RecipeParameters):
     """Preparation parameters for Gemma 4 checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    lm_head_quantization: str | None = param(
+        None,
+        flag="--lm-head-quantization",
+        choices=("int8-block32",),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="BF16",
+        help="quantize the target BF16 LM head to 8.50 bpw INT8 with per-32 BF16 scales (~44.7 dB SQNR, "
+             "D_KL ~ 6e-8) on SM120/121 GPUs to cut head memory traffic 1.88x",
+        status_label=lambda v: "INT8 block-32 LM head" if v == "int8-block32" else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.lm_head_quantization is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--lm-head-quantization int8-block32 requires SM120/121 GPUs")
+            if self.prompt_logprobs is not None and self.prompt_logprobs.enabled:
+                raise UsageError("--lm-head-quantization int8-block32 cannot accompany --prompt-logprobs")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.lm_head_quantization == "int8-block32":
+            # Gemma 4 ties lm_head to embed_tokens, so a quantized head adds an
+            # 8.50 bpw copy alongside the BF16 embedding table (cutting decode
+            # LM head traffic 1.88x). Estimate from local config when available,
+            # falling back to Gemma-4-26B's 262144x2816 head (784,334,848 B).
+            vocab, hidden = 262_144, 2_816
+            repo = Path(context.checkpoint.repository)
+            if repo.is_dir() and (repo / "config.json").is_file():
+                from .config import ModelConfig
+
+                config = ModelConfig.load(repo)
+                vocab, hidden = config.vocabulary, config.hidden
+            weights_bytes += (vocab * hidden * 17) // 16
+        return weights_bytes
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)

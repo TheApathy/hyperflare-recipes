@@ -198,3 +198,37 @@ def test_qwen38_deterministic_flag_propagates_to_identity_and_session(tmp_path, 
     qwen38_tuning.preparation_session(device=torch.device("cpu"), checkpoint="rev", deterministic_output=True)
     assert captured["deterministic_output"] is True
     assert captured["numerical_policy"].endswith("-deterministic")
+
+
+def test_gemma4_lm_head_quantization_cli_validation_and_memory(tmp_path):
+    from hyperflare_recipes.recipes.gemma4 import bootstrap as gemma4_boot
+    from hyperflare_recipes.recipes.gemma4 import recipe as gemma4_recipe
+
+    reg = recipes()
+    model = ResolvedModel(gemma4_recipe.RECIPE, gemma4_recipe.RECIPE.checkpoints[7])  # gemma-4-26b-a4b-nvfp4
+    cfg = Configuration(tmp_path / "config.toml", {}, False)
+    args = parse_args(["export", "gemma-4-26b-a4b-nvfp4", "--lm-head-quantization", "int8-block32"], recipes=reg)
+    params = resolve_parameters(model, args, cfg, multi_host=False)
+    assert params.lm_head_quantization == "int8-block32"
+
+    ctx_gb10 = ParameterContext(recipe=gemma4_recipe.RECIPE, checkpoint=model.checkpoint, root=params, gpus=(_gpu((12, 1)),), world_size=1)
+    params.validate(ctx_gb10)
+
+    ctx_sm103 = ParameterContext(recipe=gemma4_recipe.RECIPE, checkpoint=model.checkpoint, root=params, gpus=(_gpu((10, 3)),), world_size=1)
+    with pytest.raises(UsageError, match="SM120/121"):
+        params.validate(ctx_sm103)
+
+    args_lp = parse_args(
+        ["export", "gemma-4-26b-a4b-nvfp4", "--lm-head-quantization", "int8-block32", "--prompt-logprobs"], recipes=reg
+    )
+    with pytest.raises(UsageError, match="--prompt-logprobs"):
+        params_lp = resolve_parameters(model, args_lp, cfg, multi_host=False)
+        params_lp.validate(ParameterContext(recipe=gemma4_recipe.RECIPE, checkpoint=model.checkpoint, root=params_lp, gpus=(_gpu((12, 1)),), world_size=1))
+
+    default_params = gemma4_recipe.Gemma4Parameters()
+    base = 18_476_148_292
+    # Tied Gemma-4-26B head adds an 8.50 bpw [262144, 2816] copy (784,334,848 B) alongside BF16 embed_tokens.
+    assert params.adjust_weights_bytes(base, ctx_gb10) - default_params.adjust_weights_bytes(base, ctx_gb10) == (262_144 * 2_816 * 17) // 16
+
+    prep_cfg = gemma4_boot.PreparationConfig(parameters=params)
+    assert prep_cfg.lm_head_quantization == "int8-block32"

@@ -87,6 +87,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.native_dense_activations.enabled
 
     @property
+    def lm_head_quantization(self) -> str | None:
+        return self.parameters.lm_head_quantization
+
+    @property
     def speculative_shapes(self):
         return (
             speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
@@ -181,6 +185,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         shard=shard,
         progress=progress,
         draft_checkpoint=draft_checkpoint,
+        lm_head_quantization=config.lm_head_quantization,
     )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -276,11 +281,17 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     "draft": weights.config.draft.text if drafting else None,
                     "headers": [s.header_sha256 for s in manifest.shards],
                     "world_size": shard.world_size,
+                    "lm_head_quantization": config.lm_head_quantization,
                     "contract": "gemma4.graph-inputs.v1",
                 },
                 sort_keys=True,
             ).encode()
         ).hexdigest()
+        numerical_policy = (
+            "default"
+            if config.lm_head_quantization is None
+            else f"default-lm-head-{config.lm_head_quantization}"
+        )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -288,7 +299,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             device=device,
             checkpoint=identity,
             workload_schema="gemma4",
-            numerical_policy="default",
+            numerical_policy=numerical_policy,
             coordinator=coordinator,
             headroom_bytes=config.headroom_bytes,
             benchmark_storage=core_storage,
