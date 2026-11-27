@@ -240,8 +240,10 @@ class PreparedRoutedExperts:
             record_numeric_tensor(decoder.active)
             for plane in decoder.indexed_scales or ():
                 record_numeric_tensor(plane.storage)
-        # A16 experts prepared with A4 capability run large prefill calls with quantized activations.
-        precision = {} if experts.plan.activation.outer_scale == "token" else {"a4_prefill": a4_prefill}
+        # A16 experts prepared with A4 capability run large prefill calls with quantized activations,
+        # except under deterministic_output=True where prefill and decode must share identical W4A16 arithmetic.
+        effective_a4_prefill = bool(a4_prefill) and not bool(getattr(session, "deterministic_output", False))
+        precision = {} if experts.plan.activation.outer_scale == "token" else {"a4_prefill": effective_a4_prefill}
         self.source = source
         self.a_scales = a_scales
         self.prequantized_input = a_scales is not None
