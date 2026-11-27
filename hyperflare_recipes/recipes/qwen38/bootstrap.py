@@ -148,6 +148,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -173,9 +177,14 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("draft head quantization must be nvfp4 or mxfp8")
-        if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
-                not self.mtp or self.speculative_method != "dflash2"):
-            raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
+        if self.draft_body_quantization not in (None, "nvfp4"):
+            raise ValueError("draft body quantization must be nvfp4")
+        if (
+            self.online_mxfp8
+            or self.draft_head_quantization is not None
+            or self.draft_body_quantization is not None
+        ) and (not self.mtp or self.speculative_method != "dflash2"):
+            raise ValueError("Flash Next online MXFP8 and draft quantization require DFlash2")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen3.8 expert scale compression must be None or 'csf'")
         if self.speculative_method not in ("mtp", "dflash2"):
@@ -372,8 +381,17 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
             value["language_model_only"] = True
         value["draft"] = None
         if config.mtp:
-            value["draft"] = dict(method=config.speculative_method,
-                online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization)
+            inherited_draft_body = "mxfp8" if config.online_mxfp8 else None
+            effective_draft_body = (
+                inherited_draft_body if config.draft_body_quantization is None else config.draft_body_quantization
+            )
+            value["draft"] = dict(
+                method=config.speculative_method,
+                online_mxfp8=config.online_mxfp8,
+                draft_head_quantization=config.draft_head_quantization,
+                **({} if effective_draft_body == inherited_draft_body
+                   else {"draft_body_quantization": effective_draft_body}),
+            )
             if draft_config is not None:
                 from .draft_config import REPOSITORY, REVISION as draft_revision
 
@@ -497,7 +515,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
 
         draft_config = load_draft_config(config.draft_snapshot)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
-                                          progress=progress, online_mxfp8=config.online_mxfp8)
+                                          progress=progress, online_mxfp8=config.online_mxfp8,
+                                          body_quantization=config.draft_body_quantization)
         if torch.cuda.get_device_properties(device).is_integrated:
             from ignition.preparation.checkpoint import inspect_indexed_checkpoint
             from ignition.preparation.host_memory import release_page_cache
@@ -598,6 +617,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "expert_scale_compression": config.expert_scale_compression,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"draft_body_quantization": config.draft_body_quantization}
+                      if config.draft_body_quantization is not None else {}),
                    **({"language_model_only": True} if config.language_model_only else {})},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -1004,6 +1025,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_round_shapes=round_shapes,
                 speculative_graph_budget=config.speculative_graph_budget,
                 speculative_method=config.speculative_method,
+                draft_body_quantization=config.draft_body_quantization,
+                draft_head_quantization=config.draft_head_quantization,
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
                 speculative_fixed_width=config.speculative_fixed_width)
         hashes = {"tokenizer": ("tokenizer.json", manifest.metadata_sha256.get("tokenizer.json", FRONTEND_SHA256["tokenizer.json"]))}

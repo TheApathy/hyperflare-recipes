@@ -6,6 +6,9 @@
 REPOSITORY = "incoai/Qwen3.8-Flash-Next-DFlash2"
 REVISION = "a22a1744e85c17364dcc54a6a420af7135d4c7f6"
 WEIGHT_BYTES = 1_206_140_008
+# Resident DFlash2 draft bytes with four-or-six NVFP4 body projections (fc, context_kv,
+# and five layers of qkv/o_proj/mlp) plus BF16 norms, grouped convolutions, and selector.
+NVFP4_WEIGHT_BYTES = 561_420_888
 
 EXPECTED = dict(hidden_size=2560, intermediate_size=7680, num_hidden_layers=5,
     num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=248320,

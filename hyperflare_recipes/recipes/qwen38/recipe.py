@@ -40,7 +40,7 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, REVISION
-from .draft_config import WEIGHT_BYTES
+from .draft_config import NVFP4_WEIGHT_BYTES, WEIGHT_BYTES
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
 _TARGET_PAGE_LAYERS = 12
@@ -66,6 +66,7 @@ class Qwen38Parameters(RecipeParameters):
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
+        draft_body_choices=("nvfp4",),
     )
     force_moe_decode_a16: bool = param(
         False,
@@ -115,8 +116,9 @@ class Qwen38Parameters(RecipeParameters):
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None
+            or self.draft_quantization.draft_body_quantization is not None
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
-            raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+            raise UsageError("Flash Next online MXFP8 and draft quantization require --speculative-method dflash2")
         if self.draft_checkpoint is not None:
             if self.speculation is None or self.speculation.method != "dflash2":
                 raise UsageError("--draft-checkpoint requires --speculative-method dflash2")
@@ -138,6 +140,7 @@ class Qwen38Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        spec = self.speculation if context.root is None else context.root.speculation
         if (
             self.expert_scale_compression.encoding == "csf"
             and context.recipe is not None
@@ -148,13 +151,19 @@ class Qwen38Parameters(RecipeParameters):
         ):
             compressed_device = context.checkpoint.scale_compressed_device_bytes.get("csf")
             if compressed_device is not None:
-                spec = None if context.root is None else context.root.speculation
-                return context.recipe.base_weights_bytes(
+                weights_bytes = context.recipe.base_weights_bytes(
                     context.checkpoint,
                     context.world_size,
                     spec,
                     device_bytes=compressed_device - context.checkpoint.expansion_bytes,
                 )
+        if (
+            spec is not None
+            and spec.method == "dflash2"
+            and self.draft_quantization.draft_body_quantization == "nvfp4"
+            and context.world_size is not None
+        ):
+            weights_bytes -= (WEIGHT_BYTES - NVFP4_WEIGHT_BYTES) // context.world_size
         return weights_bytes
 
 
