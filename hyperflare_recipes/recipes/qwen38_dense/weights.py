@@ -24,7 +24,7 @@ def _tensor_fp8_groupable(loader, parts, *, row_ranges=None):
     for part in unique_parts:
         for suffix in ("weight", "weight_scale", "input_scale"):
             tensor = loader._sources.get(f"{part}.{suffix}")
-            if tensor is None or tensor.is_meta:
+            if tensor is None or (suffix != "weight" and tensor.is_meta):
                 return False
     input_scale = loader._tensor_fp8_input_scale(unique_parts[0])
     if any(loader._tensor_fp8_input_scale(part) != input_scale for part in unique_parts[1:]):
