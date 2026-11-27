@@ -17,6 +17,7 @@ from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.shared_expert_gate import PreparedSharedExpertGate
 from hyperflare_recipes.components.weights import MLPWeights
 from .checkpoint_schema import TEXT_PREFIX
 from ignition.preparation.scratch import ScratchArena
@@ -114,11 +115,27 @@ class QwenMoeScratch:
             self.routed_output[:tokens], self.output[:tokens], self.shared.rows(tokens))
 
 
+def _finish_runtime_reference(projected: torch.Tensor, gate: torch.Tensor,
+                              routed: torch.Tensor | None = None) -> torch.Tensor:
+    shared = projected * torch.sigmoid(gate)
+    return shared if routed is None else routed + shared
+
+
+class _SharedFinishRuntime:
+    """Expose static reference semantics on the class and prepared Triton gating on instances."""
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return _finish_runtime_reference
+        return instance._finish_runtime
+
+
 class PreparedSharedExpert(PreparedMLP):
     """MXFP8 or stored BF16 SwiGLU with BF16 SiLU and sigmoid boundaries."""
 
     def __init__(self, source, weights: SharedExpertWeights, *, session: PreparationSession, name: str,
-                 scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None):
+                 scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None,
+                 routed_output: torch.Tensor | None = None, combined_output: torch.Tensor | None = None):
         if source.ndim != 2 or source.shape[1] != 2560 or source.dtype != torch.bfloat16:
             raise ValueError("shared expert input must be BF16 [tokens, 2560]")
         def geometry(weight):
@@ -145,20 +162,44 @@ class PreparedSharedExpert(PreparedMLP):
         self.output = scratch.output
         self.gate_projection = UnquantizedProjection(source, weights.gate, self.gate_logits,
             session=session, name=f"{name}.shared_gate")
+        # Prepare both gate-only and gate-plus-routed specializations up front so neither
+        # runtime execution nor CUDA graph capture compiles lazily.
+        if device.type == "cuda":
+            self.gate_only = PreparedSharedExpertGate(
+                self.projected, self.gate_logits, self.output,
+                add_routed=False, session=session, name=f"{name}.gate_only",
+            )
+            self.gate_add = PreparedSharedExpertGate(
+                self.projected, self.gate_logits,
+                self.output if combined_output is None else combined_output,
+                routed=self.projected if routed_output is None else routed_output,
+                add_routed=True, session=session, name=f"{name}.gate_add",
+            )
+        else:
+            self.gate_only = self.gate_add = None
 
     def functional(self, *, session):
         super().functional(session=session)
         self.gate_projection.functional(session=session)
+        if self.gate_only is not None:
+            self.gate_only.functional(session=session)
+        if self.gate_add is not None:
+            self.gate_add.functional(session=session)
         self.scratch = self.gate_logits = self.projected = None
         return self
 
     def project_runtime(self, source):
         return super().__call__(source), self.gate_projection(source)
 
-    @staticmethod
-    def finish_runtime(projected, gate, routed=None):
-        shared = projected * torch.sigmoid(gate)
-        return shared if routed is None else routed + shared
+    def _finish_runtime(self, projected, gate, routed=None):
+        if routed is None:
+            if self.gate_only is not None:
+                return self.gate_only(projected, gate)
+        elif self.gate_add is not None:
+            return self.gate_add(projected, gate, routed)
+        return _finish_runtime_reference(projected, gate, routed)
+
+    finish_runtime = _SharedFinishRuntime()
 
 
 class PreparedQwenMoe:
@@ -190,7 +231,8 @@ class PreparedQwenMoe:
             session=session, name=f"{name}.router")
         self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk")
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
-            scratch=scratch.shared, projection_workspace=projection_workspace)
+            scratch=scratch.shared, projection_workspace=projection_workspace,
+            routed_output=self.routed_output, combined_output=self.output)
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill)
