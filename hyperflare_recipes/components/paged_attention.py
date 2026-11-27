@@ -162,7 +162,8 @@ class PreparedPagedAttention:
                 window_left=window, has_sinks=sink is not None, causal=causal, kv_dtype=key.dtype,
                 caller_owned_placeholders=caller_owned_placeholders, has_relative_bias=relative_bias is not None,
                 sink_layout="row" if sink is not None and sink.ndim == 2 else "head",
-                tail_pages_per_request=tail_pages))
+                tail_pages_per_request=tail_pages,
+                deterministic_output=bool(getattr(session, "deterministic_output", False))))
         else:
             geometry = dict(device=q.device, q_dtype=q.dtype, kv_dtype=key.dtype,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
