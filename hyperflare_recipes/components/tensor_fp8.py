@@ -12,7 +12,7 @@ from b12x.preparation import PreparedCall
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import benchmark_resource, declare
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 
 _SCALED_MM_MIN_ROWS = 128
@@ -35,6 +35,7 @@ def _fake_scaled_mm_out(source, weight, unit_scale, output_scale, out):
 class TensorFP8Weight:
     packed: object
     input_scale: torch.Tensor
+    per_block_scale: bool = False
 
     @property
     def in_features(self) -> int:
@@ -53,6 +54,19 @@ class TensorFP8Projection:
                 or output.dtype != source.dtype or output.device != source.device):
             raise ValueError("tensor-FP8 projection requires matching BF16 input and output matrices")
         self.weight, self.output = weight, output
+        self.per_block_scale = bool(weight.per_block_scale)
+        self.activation_block_scale = None
+        self.workspace_nbytes = None
+        self.sm103 = False
+        if self.per_block_scale:
+            w = weight.packed
+            if (w.in_features != w.padded_in_features or w.in_features % 128 or w.out_features % 128
+                    or w.block_scale.dtype != torch.float32
+                    or w.block_scale.shape != (w.out_features // 128, w.in_features // 128)
+                    or not w.block_scale.is_contiguous() or not output.is_contiguous()):
+                raise ValueError(
+                    "per-block tensor-FP8 projection requires 128-aligned weights, FP32 block scales, and contiguous output"
+                )
         for tensor in (weight.packed.values, weight.packed.scale_mma, weight.packed.block_scale,
                        weight.packed.output_scale, weight.input_scale):
             record_numeric_tensor(tensor)
@@ -74,13 +88,62 @@ class TensorFP8Projection:
             and output.is_contiguous()
         )
         if self.use_scaled_mm:
-            self.unit_scale = persistent_copy(torch.ones((1,), dtype=torch.float32, device=source.device))
+            if self.per_block_scale:
+                self.unit_scale = persistent_copy(torch.ones((rows, 1), dtype=torch.float32, device=source.device))
+                self.output_scale = persistent_copy(
+                    weight.packed.block_scale[:, 0].repeat_interleave(128).unsqueeze(0).contiguous()
+                )
+                record_numeric_tensor(self.output_scale)
+            else:
+                self.unit_scale = persistent_copy(torch.ones((1,), dtype=torch.float32, device=source.device))
+                self.output_scale = weight.packed.output_scale
             record_numeric_tensor(self.unit_scale)
             self.plan = None
             return
         self.unit_scale = None
-        self.plan = blockscaled.plan(blockscaled.query_from_call(self.quantized, weight.packed))
+        self.output_scale = None
         quantized = self.quantized
+        if self.per_block_scale:
+            from .sm103 import is_sm103
+
+            n, k = weight.packed.out_features, weight.packed.in_features
+            self.activation_block_scale = persistent_copy(
+                torch.ones((rows, k // 128), dtype=torch.float32, device=source.device)
+            )
+            record_numeric_tensor(self.activation_block_scale)
+            self.sm103 = is_sm103(source.device)
+            if self.sm103:
+                from .block_fp8_sm103 import plan as sm103_plan
+
+                self.plan = sm103_plan(rows, k, n, source.device)
+            else:
+                self.plan = blockscaled.plan(blockscaled.FixedBlockscaledQuery(
+                    recipe="block_fp8", call_kind="serialized", max_rows=rows,
+                    in_features=k, padded_in_features=k, out_features=n,
+                    input_dtype="float8_e4m3fn", output_dtype="bfloat16", expected_m=rows))
+            act_scales = self.activation_block_scale
+
+            def prepare(state):
+                quantized.zero_()
+                w = weight.packed
+                return PreparedCall(run=lambda: state.run_serialized(
+                    quantized, act_scales, w.values, w.block_scale, None,
+                    ab_dtype="float8_e4m3fn", sf_dtype="float32", c_dtype="bfloat16",
+                    sf_vec_size=128, block_fp8=True, stream=None), owners=(weight, act_scales))
+
+            def benchmark(state):
+                inputs = benchmark_resource(session, ("tensor_fp8", name), lambda:
+                    torch.randn(source.shape, device=source.device).clamp(-4, 4).to(torch.float8_e4m3fn))
+                w = weight.packed
+                return PreparedCall(run=lambda: state.run_serialized(
+                    inputs, act_scales, w.values, w.block_scale, None,
+                    ab_dtype="float8_e4m3fn", sf_dtype="float32", c_dtype="bfloat16",
+                    sf_vec_size=128, block_fp8=True, stream=None), owners=(weight, act_scales))
+
+            declare(session, (self.plan.request(name=name, prepare_call=prepare, benchmark_call=benchmark),))
+            register_finalizer(session, self._finalize_workspace)
+            return
+        self.plan = blockscaled.plan(blockscaled.query_from_call(self.quantized, weight.packed))
 
         def prepare(state):
             quantized.zero_()
@@ -99,6 +162,24 @@ class TensorFP8Projection:
 
         declare(session, (self.plan.request(name=name, prepare_call=prepare, benchmark_call=benchmark),))
 
+    def _finalize_workspace(self):
+        from .block_fp8 import _workspace_bytes
+
+        self.workspace_nbytes = _workspace_bytes(self.plan)
+
+    def _run_block_fp8(self, quantized, output):
+        from .block_fp8 import _project_out, _workspace_bytes
+
+        activation_scales = self.activation_block_scale
+        weight_scales = self.weight.packed.block_scale
+        if self.sm103 and quantized.shape[0] <= 32:
+            activation_scales = activation_scales.T.contiguous()
+            weight_scales = weight_scales.T.contiguous()
+        nbytes = _workspace_bytes(self.plan) if self.workspace_nbytes is None else self.workspace_nbytes
+        workspace = torch.empty(nbytes, dtype=torch.uint8, device=quantized.device)
+        _project_out(quantized, activation_scales, self.weight.packed.values,
+                     weight_scales, output, workspace, self.plan.handle)
+
     def functional(self, *, session):
         """Expose calibrated activation and output storage to forward compilation."""
         del session
@@ -116,13 +197,20 @@ class TensorFP8Projection:
                 shape, stride, dtype = self.output_layout
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                 _scaled_mm_out(quantized, self.weight.packed.values, self.unit_scale,
-                               self.weight.packed.output_scale, output)
+                               self.output_scale, output)
+                return output
+            if self.per_block_scale:
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+                self._run_block_fp8(quantized, output)
                 return output
             return blockscaled.mm(quantized, self.weight.packed, plan=self.plan)
         quantized.copy_((source.float() / self.weight.input_scale).clamp(-448, 448))
         if self.use_scaled_mm:
             _scaled_mm_out(quantized, self.weight.packed.values, self.unit_scale,
-                           self.weight.packed.output_scale, output)
+                           self.output_scale, output)
+        elif self.per_block_scale:
+            self._run_block_fp8(quantized, output)
         else:
             output.copy_(blockscaled.mm(quantized, self.weight.packed, plan=self.plan))
         return output

@@ -101,6 +101,29 @@ class GDNScratch:
                    prefill.beta)
 
     @cached_property
+    def unfused_qkv_z(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Disjoint contiguous QKV and Z buffers shared by serialized unfused layers.
+
+        When ``projected_qkvz`` is contiguous (the unpacked B/A layout), its
+        storage is partitioned into contiguous ``projected_qkv`` and ``z``
+        views with zero extra device memory. Otherwise one contiguous pair is
+        allocated once on this scratch instance and reused across layers.
+        """
+        tokens = self.projected_qkvz.shape[0]
+        qkv_width, z_width = self.projected_qkv.shape[1], self.z.shape[1]
+        if self.projected_qkvz.is_contiguous():
+            flat = self.projected_qkvz.view(-1)
+            qkv_elems = tokens * qkv_width
+            return (
+                flat[:qkv_elems].view(tokens, qkv_width),
+                flat[qkv_elems:qkv_elems + tokens * z_width].view(tokens, z_width),
+            )
+        return (
+            torch.zeros_like(self.projected_qkv, memory_format=torch.contiguous_format),
+            torch.zeros_like(self.z, memory_format=torch.contiguous_format),
+        )
+
+    @cached_property
     def mxfp8_output(self):
         return self.allocate_mxfp8_output()
 
@@ -283,13 +306,13 @@ class PreparedGDN:
             not self.fused_qkvzba
             and not self.fused_qkvz
             and partitions is None
-            and (not scratch.projected_qkv.is_contiguous() or not scratch.z.is_contiguous())
-        ):
-            scratch = replace(
-                scratch,
-                projected_qkv=torch.zeros_like(scratch.projected_qkv, memory_format=torch.contiguous_format),
-                z=torch.zeros_like(scratch.z, memory_format=torch.contiguous_format),
+            and (
+                scratch.projected_qkv.stride() != (scratch.projected_qkv.shape[1], 1)
+                or scratch.z.stride() != (scratch.z.shape[1], 1)
             )
+        ):
+            projected_qkv, z = scratch.unfused_qkv_z
+            scratch = replace(scratch, projected_qkv=projected_qkv, z=z)
             self.scratch = scratch
 
         from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
@@ -470,7 +493,7 @@ class PreparedGDN:
                 value_heads=self.value_heads,
                 checkpoint_export=checkpoint_export,
                 null_state_index=0,
-                recurrence_policy="sequential_k1",
+                recurrence_policy="auto",
             )
             q, k, v = scratch.convolved_qkv.split((2048 // world_size, 2048 // world_size, 6144 // world_size), dim=-1)
             args = dict(

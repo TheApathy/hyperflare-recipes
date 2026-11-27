@@ -17,6 +17,32 @@ from hyperflare_recipes.components.weights import DirectWeightLoader, quantize_b
 from .config import ModelConfig, TEXT_PREFIX
 
 
+def _tensor_fp8_groupable(loader, parts, *, row_ranges=None):
+    if not parts or not all(loader.linear_format(part) == "tensor_fp8" for part in parts):
+        return False
+    unique_parts = tuple(dict.fromkeys(parts))
+    for part in unique_parts:
+        for suffix in ("weight", "weight_scale", "input_scale"):
+            tensor = loader._sources.get(f"{part}.{suffix}")
+            if tensor is None or tensor.is_meta:
+                return False
+    input_scale = loader._tensor_fp8_input_scale(unique_parts[0])
+    if any(loader._tensor_fp8_input_scale(part) != input_scale for part in unique_parts[1:]):
+        return False
+    calibration = loader._tensor_fp8_calibration(unique_parts[0])
+    if all(loader._tensor_fp8_calibration(part) == calibration for part in unique_parts[1:]):
+        return True
+    ranges = (None,) * len(parts) if row_ranges is None else row_ranges
+    for part, row_range in zip(parts, ranges, strict=True):
+        shape = loader._sources[f"{part}.weight"].shape
+        if len(shape) != 2 or shape[1] % 128:
+            return False
+        rows = shape[0] if row_range is None else row_range[1] - row_range[0]
+        if rows <= 0 or rows % 128:
+            return False
+    return True
+
+
 def _gdn_projection_groups(config, loader):
     groups = {}
     packed_inputs = config.pack_gdn_inputs
@@ -30,8 +56,29 @@ def _gdn_projection_groups(config, loader):
             groups[prefix + "qkvzba"] = (*qkvz, *ba)
         else:
             groups[prefix + "ba"] = ba
-            if all(loader.linear_format(part) == "mxfp8" for part in qkvz):
+            if all(loader.linear_format(part) == "mxfp8" for part in qkvz) or _tensor_fp8_groupable(loader, qkvz):
                 groups[prefix + "qkvz"] = qkvz
+    return groups
+
+
+def _tensor_fp8_attention_groups(config, loader):
+    groups = {}
+    heads, dim = config.text["num_attention_heads"], config.text["head_dim"]
+    q_ranges = tuple((head * 2 * dim, head * 2 * dim + dim) for head in range(heads))
+    gate_ranges = tuple((head * 2 * dim + dim, (head + 1) * 2 * dim) for head in range(heads))
+    for index, kind in enumerate(config.layers):
+        if kind != "full_attention":
+            continue
+        prefix = f"layers.{index}.self_attn."
+        q_part, k_part, v_part = (TEXT_PREFIX + "." + prefix + field for field in ("q_proj", "k_proj", "v_proj"))
+        q_source = loader._sources.get(f"{q_part}.weight")
+        qgkv_parts = (q_part,) * (2 * heads) + (k_part, v_part)
+        qgkv_ranges = (*q_ranges, *gate_ranges, None, None)
+        if (q_source is not None and tuple(q_source.shape) == (2 * heads * dim, config.hidden)
+                and _tensor_fp8_groupable(loader, qgkv_parts, row_ranges=qgkv_ranges)):
+            groups[prefix + "qgkv_proj"] = (qgkv_parts, qgkv_ranges)
+        elif _tensor_fp8_groupable(loader, (k_part, v_part)):
+            groups[prefix + "kv_proj"] = ((k_part, v_part), None)
     return groups
 
 
@@ -91,8 +138,13 @@ class ModelWeights:
                          if loader.linear_format(TEXT_PREFIX + "." + prefix + "q_proj") == "bfloat16" else parts)
                 for prefix, parts in attention_groups.items()
             }
-            attention_names = {part.removeprefix(TEXT_PREFIX + ".") + ".weight"
-                               for parts in attention_groups.values() for part in parts}
+            tensor_fp8_attention_groups = _tensor_fp8_attention_groups(config, loader)
+            attention_names = (
+                {part.removeprefix(TEXT_PREFIX + ".") + ".weight"
+                 for parts in attention_groups.values() for part in parts}
+                | {part.removeprefix(TEXT_PREFIX + ".") + ".weight"
+                   for parts, _ in tensor_fp8_attention_groups.values() for part in parts}
+            )
             gdn_groups = _gdn_projection_groups(config, loader)
             gdn_names = {part.removeprefix(TEXT_PREFIX + ".") + ".weight": part
                          for parts in gdn_groups.values() for part in parts}
@@ -161,6 +213,16 @@ class ModelWeights:
                     field = "qgkv_proj"
                 projections[prefix + field] = quantize_bf16_linear_as_mxfp8(combined)
                 del combined
+            for name, (parts, row_ranges) in tensor_fp8_attention_groups.items():
+                combined = loader.load_linear_group(parts, row_ranges=row_ranges)
+                unique_parts = tuple(dict.fromkeys(parts))
+                expected_rows = sum(
+                    tree.get_submodule(part.removeprefix(TEXT_PREFIX + ".")).out_features
+                    for part in unique_parts
+                )
+                if (combined.out_features, combined.in_features) != (expected_rows, config.hidden):
+                    raise ValueError(f"{name}: checkpoint projection shape differs from the model")
+                projections[name] = combined
             head = loader.load_linear("lm_head")
             head_shape = tuple(head.shape) if isinstance(head, torch.Tensor) else (head.out_features, head.in_features)
             if head_shape != (config.vocabulary, config.hidden):

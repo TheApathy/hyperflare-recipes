@@ -494,3 +494,171 @@ def test_gdn_commit_uses_tuned_64_row_8_warp_tiling(monkeypatch):
     assert warmups[0][0] is gdn_recovery._commit.fn
     assert warmups[0][1] == (2, sequences, layers * value_heads)
     assert warmups[0][2]["num_warps"] == 8 and warmups[0][2]["num_stages"] == 2
+
+
+def _fake_gdn_module(hidden_size=128):
+    return SimpleNamespace(
+        num_k_heads=16,
+        num_v_heads=48,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_dim=10240,
+        conv_kernel_size=4,
+        hidden_size=hidden_size,
+        activation="silu",
+        conv1d=SimpleNamespace(weight=torch.zeros((10240, 1, 4), dtype=torch.bfloat16, device="meta"), bias=None),
+        A_log=torch.zeros((48,), dtype=torch.float32, device="meta"),
+        dt_bias=torch.zeros((48,), dtype=torch.bfloat16, device="meta"),
+        norm=SimpleNamespace(
+            weight=torch.ones((128,), dtype=torch.float32, device="meta"),
+            variance_epsilon=1e-6,
+            activation="silu",
+        ),
+    )
+
+
+def _patch_prepared_gdn_cpu(monkeypatch, *, captured_caps=None):
+    from hyperflare_recipes.components import sm103
+
+    monkeypatch.setattr(sm103, "is_sm103", lambda device: False)
+    monkeypatch.setattr(gated_delta, "UnquantizedProjection", lambda inputs, weight, output, **kw: SimpleNamespace(inputs=inputs, output=output))
+    monkeypatch.setattr(gated_delta, "PreparedGatedRMSNorm", lambda *args, **kw: SimpleNamespace())
+    monkeypatch.setattr(gated_delta, "prepare_sequence_binding", lambda *args, **kw: SimpleNamespace(scratch=torch.empty(0, dtype=torch.uint8)))
+    monkeypatch.setattr(gated_delta.short_conv, "Caps", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(gated_delta.short_conv, "invocation_from_tensors", lambda **kw: kw)
+    monkeypatch.setattr(gated_delta.short_conv, "plan", lambda caps, **kw: SimpleNamespace(caps=caps))
+
+    def fake_prefill_caps(**kw):
+        caps = SimpleNamespace(**kw)
+        if captured_caps is not None:
+            captured_caps.append(caps)
+        return caps
+
+    monkeypatch.setattr(gated_delta.gdn_prefill, "Caps", fake_prefill_caps)
+    monkeypatch.setattr(gated_delta.gdn_prefill, "invocation_from_tensors", lambda **kw: kw)
+    monkeypatch.setattr(gated_delta.gdn_prefill, "plan", lambda caps, **kw: SimpleNamespace(caps=caps))
+
+
+@pytest.mark.parametrize("checkpoint_export", [False, True])
+def test_prepared_gdn_prefill_uses_auto_recurrence_policy(monkeypatch, checkpoint_export):
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    captured = []
+    _patch_prepared_gdn_cpu(monkeypatch, captured_caps=captured)
+    # Bypass only the CUDA device guard for CPU metadata testing without initializing CUDA.
+    fake_device = torch.device("meta")
+    module = _fake_gdn_module(hidden_size=128)
+    source = torch.empty((64, 128), dtype=torch.bfloat16, device=fake_device)
+    scratch = gated_delta.GDNScratch.allocate(64, fake_device, hidden_size=128)
+    state = gated_delta.GDNState.allocate(4, fake_device)
+    metadata = DeltaMetadata.allocate(1, torch.device("cpu"))
+    # Keep metadata device equal to source device except scalar checks.
+    metadata = SimpleNamespace(
+        query_start_loc=metadata.query_start_loc,
+        convolution_slots=metadata.convolution_slots,
+        fresh=metadata.fresh,
+        accepted_tokens=metadata.accepted_tokens,
+        state_indices=metadata.state_indices,
+        initial_state_indices=metadata.initial_state_indices,
+        final_state_indices=metadata.final_state_indices,
+        checkpoint_state_indices=metadata.checkpoint_state_indices,
+        checkpoint_offsets=metadata.checkpoint_offsets,
+        num_seqs=metadata.num_seqs,
+        num_tokens=metadata.num_tokens,
+    )
+    projections = {
+        "in_proj_qkvz": torch.empty((16384, 128), dtype=torch.bfloat16, device=fake_device),
+        "in_proj_ba": torch.empty((96, 128), dtype=torch.bfloat16, device=fake_device),
+        "out_proj": torch.empty((128, 6144), dtype=torch.bfloat16, device=fake_device),
+    }
+
+    # Wrap source.device.type check by patching PreparedGDN on CPU via a small subclassed tensor proxy?
+    # Simpler: test the exact Caps construction by patching torch.device comparison to allow meta.
+    class _FakeCudaDevice:
+        type = "cuda"
+
+        def __eq__(self, other):
+            return other == fake_device or isinstance(other, _FakeCudaDevice)
+
+    fake_cuda = _FakeCudaDevice()
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: fake_cuda))
+
+    gated_delta.PreparedGDN(
+        module, projections, source, scratch, state, metadata,
+        mode="prefill", session=None, name="gdn.prefill",
+        checkpoint_export=checkpoint_export,
+    )
+    assert len(captured) == 1
+    assert captured[0].recurrence_policy == "auto"
+    assert captured[0].checkpoint_export is checkpoint_export
+    assert captured[0].max_tokens == 64
+    assert captured[0].key_heads == 16 and captured[0].value_heads == 48
+
+
+@pytest.mark.parametrize("pack_ba", [False, True])
+def test_unfused_gdn_scratch_shares_contiguous_buffers_without_per_layer_copies(pack_ba):
+    base = gated_delta.GDNScratch.allocate(64, torch.device("cpu"), hidden_size=128, pack_ba=pack_ba)
+    for tokens in (64, 16):
+        view = base.rows(tokens)
+        qkv1, z1 = view.unfused_qkv_z
+        qkv2, z2 = view.unfused_qkv_z
+        assert qkv1 is qkv2 and z1 is z2
+        assert qkv1.is_contiguous() and z1.is_contiguous()
+        assert tuple(qkv1.shape) == (tokens, 10240)
+        assert tuple(z1.shape) == (tokens, 6144)
+        # Disjoint memory regions: writing qkv must not modify z.
+        qkv1.fill_(1.0)
+        z1.fill_(2.0)
+        assert torch.all(qkv1 == 1.0) and torch.all(z1 == 2.0)
+        if not pack_ba:
+            # Zero extra allocation: both contiguous slices live inside projected_qkvz.
+            base_ptr = view.projected_qkvz.data_ptr()
+            assert qkv1.data_ptr() == base_ptr
+            assert z1.data_ptr() == base_ptr + tokens * 10240 * 2
+
+
+@pytest.mark.parametrize("pack_ba", [False, True])
+def test_unfused_prepared_gdn_layers_share_scratch_without_per_layer_allocation(monkeypatch, pack_ba):
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    _patch_prepared_gdn_cpu(monkeypatch)
+    fake_device = torch.device("cpu")
+    module = _fake_gdn_module(hidden_size=128)
+    module.conv1d.weight = torch.zeros((10240, 1, 4), dtype=torch.bfloat16)
+    module.A_log = torch.zeros((48,), dtype=torch.float32)
+    module.dt_bias = torch.zeros((48,), dtype=torch.bfloat16)
+    module.norm.weight = torch.ones((128,), dtype=torch.float32)
+    source = torch.zeros((16, 128), dtype=torch.bfloat16)
+    scratch = gated_delta.GDNScratch.allocate(16, fake_device, hidden_size=128, pack_ba=pack_ba)
+    state = gated_delta.GDNState.allocate(3, fake_device)
+    metadata = DeltaMetadata.allocate(1, fake_device)
+    projections = {
+        "in_proj_qkv": torch.empty((10240, 128), dtype=torch.bfloat16),
+        "in_proj_z": torch.empty((6144, 128), dtype=torch.bfloat16),
+        "in_proj_ba": torch.empty((96, 128), dtype=torch.bfloat16),
+        "out_proj": torch.empty((128, 6144), dtype=torch.bfloat16),
+    }
+
+    class _FakeCudaDevice:
+        type = "cuda"
+
+        def __eq__(self, other):
+            return other == fake_device or isinstance(other, _FakeCudaDevice)
+
+    fake_cuda = _FakeCudaDevice()
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: fake_cuda))
+
+    layers = [
+        gated_delta.PreparedGDN(
+            module, projections, source, scratch, state, metadata,
+            mode="prefill", session=None, name=f"layer{i}.gdn",
+        )
+        for i in range(4)
+    ]
+    qkv_ptrs = {layer.scratch.projected_qkv.data_ptr() for layer in layers}
+    z_ptrs = {layer.scratch.z.data_ptr() for layer in layers}
+    assert len(qkv_ptrs) == 1 and len(z_ptrs) == 1
+    assert all(layer.scratch.projected_qkv.is_contiguous() and layer.scratch.z.is_contiguous() for layer in layers)
+    assert qkv_ptrs != z_ptrs
+    if not pack_ba:
+        assert next(iter(qkv_ptrs)) == scratch.projected_qkvz.data_ptr()

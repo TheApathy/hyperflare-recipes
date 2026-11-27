@@ -94,3 +94,51 @@ def test_tensor_fp8_mixed_group_fuses_identical_scales_only(tmp_path):
         mixed = loader.load_mixed_linear_group(("a", "b", "c"))
         assert isinstance(mixed, GroupedLinearWeights)
         assert mixed.widths == (192, 64)
+
+
+@pytest.mark.parametrize("rows", [8, 128])
+@pytest.mark.parametrize("functional", [False, True])
+@torch.no_grad()
+def test_tensor_fp8_group_distinct_weight_scales_cuda_parity(tmp_path, rows, functional):
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
+
+    g = torch.Generator().manual_seed(409)
+    wa = torch.randn((256, 256), generator=g).mul(16).to(torch.float8_e4m3fn)
+    wb = torch.randn((128, 256), generator=g).mul(16).to(torch.float8_e4m3fn)
+    input_scale = 0.041
+    ws_a, ws_b = 0.013, 0.029
+    tensors = {
+        "a.weight": wa, "a.weight_scale": torch.tensor(ws_a), "a.input_scale": torch.tensor(input_scale),
+        "b.weight": wb, "b.weight_scale": torch.tensor(ws_b), "b.input_scale": torch.tensor(input_scale),
+    }
+    save_file(tensors, str(tmp_path / "weights.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": sum(t.nbytes for t in tensors.values())},
+        "weight_map": {name: "weights.safetensors" for name in tensors}}))
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {
+        "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {"a": {"quant_algo": "FP8"}, "b": {"quant_algo": "FP8"}}}}))
+    with DirectWeightLoader(inspect_indexed_checkpoint(tmp_path), "cuda:0") as loader:
+        weight = loader.load_linear_group(("a", "b"))
+    assert isinstance(weight, TensorFP8Weight)
+    assert weight.per_block_scale is True
+    assert torch.equal(weight.packed.values[:256].cpu().view(torch.uint8), wa.view(torch.uint8))
+    assert torch.equal(weight.packed.values[256:].cpu().view(torch.uint8), wb.view(torch.uint8))
+
+    source = torch.randn((rows, 256), generator=g).mul(8).bfloat16()
+    device_source = source.cuda()
+    output = torch.empty((rows, 384), dtype=torch.bfloat16, device="cuda")
+    with PreparationSession(device=device_source.device, autotune=False, compile_workers=0) as session:
+        projection = TensorFP8Projection(device_source, weight, output, session=session, name="tensor-fp8-per-block")
+        if functional:
+            projection.functional(session=session)
+    assert projection.use_scaled_mm == (rows >= 128)
+    actual = projection(device_source)
+    torch.cuda.synchronize()
+    quantized = (source.float() / input_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    expected = torch.cat((
+        (quantized.float() @ wa.float().T) * (ws_a * input_scale),
+        (quantized.float() @ wb.float().T) * (ws_b * input_scale),
+    ), dim=-1)
+    torch.testing.assert_close(actual.float().cpu(), expected, rtol=.015, atol=.03)

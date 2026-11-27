@@ -858,17 +858,23 @@ class DirectWeightLoader:
         return {name for name in self.manifest.tensors
                 if self.prefixes is None or name.startswith(self.prefixes)}
 
-    def _tensor_fp8_calibration(self, prefix):
+    def _tensor_fp8_scalar_bits(self, prefix, suffix):
         import torch
 
-        bits = []
-        for suffix in ("weight_scale", "input_scale"):
-            scalar = self._sources[f"{prefix}.{suffix}"]
-            if (scalar.dtype != torch.float32 or scalar.numel() != 1
-                    or not bool((torch.isfinite(scalar) & (scalar > 0)).all())):
-                raise ValueError(f"{prefix}.{suffix} must be a positive finite FP32 scalar")
-            bits.append(int(scalar.reshape(()).view(torch.int32).item()))
-        return tuple(bits)
+        scalar = self._sources[f"{prefix}.{suffix}"]
+        if (scalar.dtype != torch.float32 or scalar.numel() != 1
+                or not bool((torch.isfinite(scalar) & (scalar > 0)).all())):
+            raise ValueError(f"{prefix}.{suffix} must be a positive finite FP32 scalar")
+        return int(scalar.reshape(()).view(torch.int32).item())
+
+    def _tensor_fp8_input_scale(self, prefix):
+        return self._tensor_fp8_scalar_bits(prefix, "input_scale")
+
+    def _tensor_fp8_calibration(self, prefix):
+        return (
+            self._tensor_fp8_scalar_bits(prefix, "weight_scale"),
+            self._tensor_fp8_scalar_bits(prefix, "input_scale"),
+        )
 
     def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False):
         import torch
@@ -879,9 +885,10 @@ class DirectWeightLoader:
         ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
         if not prefixes or len(prefixes) != len(ranges):
             raise ValueError("tensor-FP8 projection group requires matching prefixes and row ranges")
-        calibration = self._tensor_fp8_calibration(prefixes[0])
-        if any(self._tensor_fp8_calibration(prefix) != calibration for prefix in prefixes[1:]):
-            raise ValueError("fused tensor-FP8 projections require bitwise-identical weight and activation scales")
+        input_scale_bits = self._tensor_fp8_input_scale(prefixes[0])
+        if any(self._tensor_fp8_input_scale(prefix) != input_scale_bits for prefix in prefixes[1:]):
+            raise ValueError("fused tensor-FP8 projections require bitwise-identical activation scales")
+        same_weight_scale = len({self._tensor_fp8_scalar_bits(prefix, "weight_scale") for prefix in prefixes}) == 1
         parts = []
         logical_k = None
         for prefix, row_range in zip(prefixes, ranges, strict=True):
@@ -895,6 +902,10 @@ class DirectWeightLoader:
             elif c1 - c0 != logical_k:
                 raise ValueError("fused tensor-FP8 projections must share input width")
             parts.append((prefix, source, r0, r1, c0, c1))
+        if not same_weight_scale and (logical_k % 128 or any((r1 - r0) % 128 for _, _, r0, r1, _, _ in parts)):
+            raise ValueError(
+                "fused tensor-FP8 projections with distinct weight scales require 128-aligned rows and columns"
+            )
         total_rows = sum(r1 - r0 for _, _, r0, r1, _, _ in parts)
         empty = torch.empty if temporary else persistent_empty
         allocate = None if temporary else persistent_empty
@@ -907,20 +918,27 @@ class DirectWeightLoader:
             self._copy(values[offset:end], source[r0:r1, c0:c1])
             provenance_sources.append(dict(tensor=f"{prefix}.weight", ranges=((r0, r1), (c0, c1))))
             offset = end
-        scales = []
-        for suffix in ("weight_scale", "input_scale"):
-            scalar = self._sources[f"{prefixes[0]}.{suffix}"]
+        unique_prefixes = (prefixes[0],) if same_weight_scale else tuple(dict.fromkeys(prefixes))
+        weight_scale_tensors = {}
+        for prefix in unique_prefixes:
+            scalar = self._sources[f"{prefix}.weight_scale"]
             if scalar.dtype != torch.float32 or scalar.numel() != 1:
-                raise ValueError(f"{prefixes[0]}.{suffix} must be a positive finite FP32 scalar")
-            scale = (torch.empty if suffix == "weight_scale" else empty)(
-                scalar.shape, dtype=torch.float32, device=self.device)
+                raise ValueError(f"{prefix}.weight_scale must be a positive finite FP32 scalar")
+            scale = torch.empty(scalar.shape, dtype=torch.float32, device=self.device)
             self._copy(scale, scalar)
-            scales.append(scale)
+            weight_scale_tensors[prefix] = scale
+        input_source = self._sources[f"{prefixes[0]}.input_scale"]
+        if input_source.dtype != torch.float32 or input_source.numel() != 1:
+            raise ValueError(f"{prefixes[0]}.input_scale must be a positive finite FP32 scalar")
+        input_scale_tensor = empty(input_source.shape, dtype=torch.float32, device=self.device)
+        self._copy(input_scale_tensor, input_source)
         self._session.flush()
-        for suffix, scale in zip(("weight_scale", "input_scale"), scales, strict=True):
+        for prefix, scale in weight_scale_tensors.items():
             if not bool((torch.isfinite(scale) & (scale > 0)).all()):
-                raise ValueError(f"{prefixes[0]}.{suffix} must be a positive finite FP32 scalar")
-        weight_scale, input_scale = (scale.reshape(()) for scale in scales)
+                raise ValueError(f"{prefix}.weight_scale must be a positive finite FP32 scalar")
+        if not bool((torch.isfinite(input_scale_tensor) & (input_scale_tensor > 0)).all()):
+            raise ValueError(f"{prefixes[0]}.input_scale must be a positive finite FP32 scalar")
+        input_scale = input_scale_tensor.reshape(())
         from ignition.preparation import provenance
 
         provenance.record_sources(
@@ -929,11 +947,24 @@ class DirectWeightLoader:
             packing="tensor_fp8",
             concatenation_axis=0 if len(provenance_sources) > 1 else None,
             statistics_domain="tensor")
-        combined_scale = weight_scale * input_scale
+        if same_weight_scale:
+            combined_scale = weight_scale_tensors[prefixes[0]].reshape(()) * input_scale
+            if not temporary:
+                combined_scale = persistent_copy(combined_scale)
+            packed = pack_weight(values, combined_scale, recipe="tensor_fp8", allocate=allocate)
+            return TensorFP8Weight(packed, input_scale)
+        unit_scale = torch.ones((), dtype=torch.float32, device=self.device)
         if not temporary:
-            combined_scale = persistent_copy(combined_scale)
-        packed = pack_weight(values, combined_scale, recipe="tensor_fp8", allocate=allocate)
-        return TensorFP8Weight(packed, input_scale)
+            unit_scale = persistent_copy(unit_scale)
+        packed = pack_weight(values, unit_scale, recipe="tensor_fp8", allocate=allocate)
+        block_offset = 0
+        for prefix, _, r0, r1, _, _ in parts:
+            block_end = block_offset + (r1 - r0) // 128
+            packed.block_scale[block_offset:block_end] = (
+                weight_scale_tensors[prefix].reshape(()) * input_scale
+            )
+            block_offset = block_end
+        return TensorFP8Weight(packed, input_scale, per_block_scale=True)
 
     @contextmanager
     def _loading_display(self):

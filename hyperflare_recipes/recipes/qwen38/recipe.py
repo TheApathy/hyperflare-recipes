@@ -196,7 +196,7 @@ RECIPE = Recipe(
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=.95, top_k=20,
         ranges={"temperature": SamplingRange(.7, 1.), "top_p": SamplingRange(.8, .95),
-                "presence_penalty": SamplingRange(0., 2.)},
+                "top_k": SamplingRange(1, 20), "presence_penalty": SamplingRange(0., 2.)},
     ),
     checkpoints=(
         Checkpoint(

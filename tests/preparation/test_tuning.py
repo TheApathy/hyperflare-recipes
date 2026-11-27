@@ -460,7 +460,7 @@ def test_qwen_recipe_preserves_preparation_cache_identity(backend):
     assert session.namespace.to_dict() == {
         "checkpoint": "revision", "headers": "digest",
         "workload_schema": "qwen38-active-operators-v1",
-        "numerical_policy": "qsa16-gdn-sequential-k1-dense-mxfp8-auto-vision-nvfp4-a16-moe-a4-route-fp32",
+        "numerical_policy": "qsa16-gdn-auto-dense-mxfp8-auto-vision-nvfp4-a16-moe-a4-route-fp32",
     }
 
 

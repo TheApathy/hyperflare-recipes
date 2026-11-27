@@ -8,8 +8,8 @@ import os
 import pytest
 import torch
 import triton
+import triton.language as tl
 
-from tests.preparation import test_graph_local_scratch_cuda as serial
 from hyperflare_recipes.components.projection_overlap import _join
 from ignition.preparation.aot import aot_forward
 
@@ -19,7 +19,44 @@ pytestmark = pytest.mark.skipif(
     reason="requires an explicitly assigned CUDA device",
 )
 
+_ADDRESSES = []
 _ASYNC_ADDRESSES = []
+
+
+@triton.jit
+def _stage(source, offset, workspace, count: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(source + index, index < count, other=0) + tl.load(offset)
+    tl.store(workspace + index, value, index < count)
+
+
+@triton.jit
+def _finish(workspace, output, count: tl.constexpr, scale: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(workspace + index, index < count, other=0)
+    tl.store(output + index, value * scale, index < count)
+
+
+@torch.library.custom_op(
+    "test_graph_local_overlap::prepared_out", mutates_args=("output", "workspace")
+)
+def _prepared_out(
+    source: torch.Tensor,
+    offset: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    handle: int,
+) -> None:
+    assert output.data_ptr() != workspace.data_ptr()
+    _ADDRESSES.append((output.data_ptr(), workspace.data_ptr()))
+    grid = (triton.cdiv(source.numel(), 256),)
+    _stage[grid](source, offset, workspace, source.numel(), 256)
+    _finish[grid](workspace, output, source.numel(), handle, 256)
+
+
+@_prepared_out.register_fake
+def _fake_prepared_out(source, offset, output, workspace, handle):
+    pass
 
 
 @torch.library.custom_op(
@@ -40,8 +77,8 @@ def _start(
     _ASYNC_ADDRESSES.append((source.data_ptr(), output.data_ptr(), workspace.data_ptr()))
     with torch.cuda.stream(auxiliary):
         grid = (triton.cdiv(source.numel(), 256),)
-        serial._stage[grid](source, offset, workspace, source.numel(), 256)
-        serial._finish[grid](workspace, output, source.numel(), handle, 256)
+        _stage[grid](source, offset, workspace, source.numel(), 256)
+        _finish[grid](workspace, output, source.numel(), handle, 256)
 
 
 @_start.register_fake
@@ -60,19 +97,19 @@ class Forward:
     def __call__(self):
         source = torch.empty_like(self.source)
         source_workspace = torch.empty_like(self.source)
-        serial._prepared_out(self.source, self.zero, source, source_workspace, 1)
+        _prepared_out(self.source, self.zero, source, source_workspace, 1)
         auxiliary = torch.empty_like(source)
         auxiliary_workspace = torch.empty_like(source)
         _start(source, self.zero, auxiliary, auxiliary_workspace, 2, self.stream_handle)
         main = torch.empty_like(source)
         main_workspace = torch.empty_like(source)
-        serial._prepared_out(self.source, self.zero, main, main_workspace, 4)
+        _prepared_out(self.source, self.zero, main, main_workspace, 4)
         _join(source, main, [auxiliary], auxiliary_workspace, self.stream_handle)
         self.output[0].copy_(auxiliary)
         self.output[1].copy_(main)
         tail = torch.empty_like(source)
         tail_workspace = torch.empty_like(source)
-        serial._prepared_out(self.source, self.output[0, :1], tail, tail_workspace, 8)
+        _prepared_out(self.source, self.output[0, :1], tail, tail_workspace, 8)
         self.output[2].copy_(tail)
 
 
@@ -89,17 +126,17 @@ def test_local_overlap_preserves_async_operands_through_join_and_capture(compile
         else:
             call()
 
-    serial._ADDRESSES.clear()
+    _ADDRESSES.clear()
     _ASYNC_ADDRESSES.clear()
     run()
     torch.cuda.synchronize()
-    assert len(serial._ADDRESSES) == 3
+    assert len(_ADDRESSES) == 3
     assert len(_ASYNC_ADDRESSES) == 1
     pending = set(_ASYNC_ADDRESSES[0])
     assert len(pending) == 3
-    assert pending.isdisjoint(serial._ADDRESSES[1])
+    assert pending.isdisjoint(_ADDRESSES[1])
     if compiled:
-        assert pending.intersection(serial._ADDRESSES[2])
+        assert pending.intersection(_ADDRESSES[2])
 
     stream = torch.cuda.Stream()
     assert stream.cuda_stream != forward.stream_handle

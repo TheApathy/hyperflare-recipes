@@ -34,13 +34,16 @@ def decoded_nvfp4(weight):
     signs = torch.where((nibbles & 0x08) != 0, -1.0, 1.0)
     unpacked = (mags * signs).reshape(n, padded_k // 16, 16)
 
-    # Unswizzle NVFP4 scale_mma [1, n_tiles, k_tiles, 32, 4, 4] back to [n, padded_k // 16].
+    # Unswizzle NVFP4 scale_mma from CuTe's 6D strided MMA view (32, 4, n_tiles, 4, k_tiles, 1)
+    # or flat F8_128x4 storage [n_tiles, k_tiles, 32, 4, 4] back to [n, padded_k // 16].
     rows_padded = ((n + 127) // 128) * 128
     cols_padded = ((padded_k // 16 + 3) // 4) * 4
-    swizzled = weight.scale_mma.view(torch.float8_e4m3fn).reshape(
-        rows_padded // 128, cols_padded // 4, 32, 4, 4,
-    )
-    unswizzled = swizzled.permute(0, 3, 2, 1, 4).reshape(rows_padded, cols_padded)[:n, :padded_k // 16]
+    scale_fp8 = weight.scale_mma.view(torch.float8_e4m3fn)
+    if scale_fp8.ndim == 6:
+        unswizzled = scale_fp8.permute(2, 1, 0, 4, 3, 5).reshape(rows_padded, cols_padded)[:n, :padded_k // 16]
+    else:
+        swizzled = scale_fp8.reshape(rows_padded // 128, cols_padded // 4, 32, 4, 4)
+        unswizzled = swizzled.permute(0, 3, 2, 1, 4).reshape(rows_padded, cols_padded)[:n, :padded_k // 16]
     gain = weight.global_scale.float().reshape(())
     reconstructed = unpacked * (unswizzled.float() * gain).unsqueeze(-1)
     return reconstructed.reshape(n, padded_k)[:, :weight.in_features].bfloat16()

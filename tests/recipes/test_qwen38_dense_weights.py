@@ -295,3 +295,74 @@ def test_qwen38_dense_model_weights_forwards_draft_body_quantization(checkpoint,
     )
     assert loaded.draft.tag == "draft"
     assert seen == [dict(progress=None, online_mxfp8=False, body_quantization="nvfp4")]
+
+
+@pytest.mark.parametrize("qkv_is,z_is,qkv_ws,z_ws,rows_z,fuses", [
+    (0.11, 0.11, 0.002, 0.002, 128, True),
+    (0.11, 0.11, 0.002, 0.005, 128, True),
+    (0.11, 0.12, 0.002, 0.002, 128, False),
+    (0.11, 0.11, 0.002, 0.005, 64, False),
+])
+def test_tensor_fp8_gdn_group_eligibility(qkv_is, z_is, qkv_ws, z_ws, rows_z, fuses):
+    prefix = f"{TEXT_PREFIX}.layers.0.linear_attn.in_proj_"
+    quantization = {prefix + field: {"quant_algo": "FP8"} for field in ("qkv", "z")}
+    config = ModelConfig(dict(layer_types=["linear_attention"]), quantization)
+    loader = DirectWeightLoader(SimpleNamespace(), "cpu")
+    loader.quantization = quantization
+    loader._sources = {
+        prefix + "qkv.weight": torch.empty((256, 128), dtype=torch.float8_e4m3fn),
+        prefix + "qkv.weight_scale": torch.tensor(qkv_ws, dtype=torch.float32),
+        prefix + "qkv.input_scale": torch.tensor(qkv_is, dtype=torch.float32),
+        prefix + "z.weight": torch.empty((rows_z, 128), dtype=torch.float8_e4m3fn),
+        prefix + "z.weight_scale": torch.tensor(z_ws, dtype=torch.float32),
+        prefix + "z.input_scale": torch.tensor(z_is, dtype=torch.float32),
+        prefix + "b.weight": torch.empty((48, 128), dtype=torch.bfloat16),
+        prefix + "a.weight": torch.empty((48, 128), dtype=torch.bfloat16),
+    }
+    groups = weights._gdn_projection_groups(config, loader)
+    if fuses:
+        assert set(groups) == {"layers.0.linear_attn.in_proj_ba", "layers.0.linear_attn.in_proj_qkvz"}
+        assert groups["layers.0.linear_attn.in_proj_qkvz"] == (prefix + "qkv", prefix + "z")
+    else:
+        assert set(groups) == {"layers.0.linear_attn.in_proj_ba"}
+
+
+@pytest.mark.parametrize("q_is,k_is,v_is,expected_key", [
+    (0.20, 0.20, 0.20, "qgkv_proj"),
+    (0.21, 0.20, 0.20, "kv_proj"),
+    (0.20, 0.21, 0.22, None),
+])
+def test_tensor_fp8_attention_group_eligibility(q_is, k_is, v_is, expected_key):
+    prefix = f"{TEXT_PREFIX}.layers.0.self_attn."
+    quantization = {prefix + field: {"quant_algo": "FP8"} for field in ("q_proj", "k_proj", "v_proj")}
+    config = ModelConfig(
+        dict(layer_types=["full_attention"], hidden_size=256, num_attention_heads=2,
+             num_key_value_heads=1, head_dim=128),
+        quantization,
+    )
+    loader = DirectWeightLoader(SimpleNamespace(), "cpu")
+    loader.quantization = quantization
+    loader._sources = {
+        prefix + "q_proj.weight": torch.empty((512, 256), dtype=torch.float8_e4m3fn),
+        prefix + "q_proj.weight_scale": torch.tensor(0.0007, dtype=torch.float32),
+        prefix + "q_proj.input_scale": torch.tensor(q_is, dtype=torch.float32),
+        prefix + "k_proj.weight": torch.empty((128, 256), dtype=torch.float8_e4m3fn),
+        prefix + "k_proj.weight_scale": torch.tensor(0.0005, dtype=torch.float32),
+        prefix + "k_proj.input_scale": torch.tensor(k_is, dtype=torch.float32),
+        prefix + "v_proj.weight": torch.empty((128, 256), dtype=torch.float8_e4m3fn),
+        prefix + "v_proj.weight_scale": torch.tensor(0.0009, dtype=torch.float32),
+        prefix + "v_proj.input_scale": torch.tensor(v_is, dtype=torch.float32),
+    }
+    groups = weights._tensor_fp8_attention_groups(config, loader)
+    if expected_key is None:
+        assert groups == {}
+    else:
+        full_key = "layers.0.self_attn." + expected_key
+        assert set(groups) == {full_key}
+        parts, ranges = groups[full_key]
+        if expected_key == "qgkv_proj":
+            assert parts == (prefix + "q_proj",) * 4 + (prefix + "k_proj", prefix + "v_proj")
+            assert ranges == ((0, 128), (256, 384), (128, 256), (384, 512), None, None)
+        else:
+            assert parts == (prefix + "k_proj", prefix + "v_proj")
+            assert ranges is None
