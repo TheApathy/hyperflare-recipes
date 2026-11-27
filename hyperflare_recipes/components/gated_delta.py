@@ -25,7 +25,9 @@ from hyperflare_recipes.components.recurrent import (
     DeltaState,
     prepare_sequence_binding,
 )
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 from hyperflare_recipes.components import sm103
@@ -302,6 +304,20 @@ class PreparedGDN:
         expected.add("out_proj")
         if set(projections) != expected:
             raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
+        self.z_scale = 1.0
+        self._z_scale_tensor = None
+        if self.fused_qkvz:
+            qkvz_weight = projections["in_proj_qkvz"]
+            if isinstance(qkvz_weight, TensorFP8Weight) and qkvz_weight.partition_scale_ratios is not None:
+                ratios = qkvz_weight.partition_scale_ratios
+                if len(ratios) != 2 or ratios[0] != 1.0:
+                    raise ValueError("fused GDN in_proj_qkvz epilogue scale ratios must be (1.0, z_scale)")
+                self.z_scale = float(ratios[1])
+                if self.z_scale != 1.0:
+                    self._z_scale_tensor = persistent_copy(
+                        torch.tensor([self.z_scale], dtype=torch.float32, device=self.device)
+                    )
+                    record_numeric_tensor(self._z_scale_tensor)
         if (
             not self.fused_qkvzba
             and not self.fused_qkvz
@@ -436,6 +452,7 @@ class PreparedGDN:
                     norm_eps=module.norm.variance_epsilon,
                     norm_activation=module.norm.activation,
                     round_normalized=True,
+                    z_scale=self._z_scale_tensor,
                 )
                 if self.fused_recovery_norm
                 else {}
@@ -536,7 +553,7 @@ class PreparedGDN:
                 None if self.output_encoding is not None else scratch.gated.view(self.tokens, self.value_heads, 128),
                 metadata.num_tokens,
                 eps=module.norm.variance_epsilon, round_normalized=True, activation=module.norm.activation,
-                encoded=self.output_encoding)
+                encoded=self.output_encoding, z_scale=self._z_scale_tensor)
 
     def functional(self, *, session, dynamic_metadata=False):
         """Keep selected kernels and persistent state while tracing intermediate allocations."""
@@ -620,7 +637,9 @@ class PreparedGDN:
             recurrence = self.chunked(convolved, a, b, metadata=runtime_metadata)
         elif self.mode == "decode":
             gated = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16, device=projected.device)
-            gdn_decode_out(convolved, a, b, z.view_as(gated), module.A_log, module.dt_bias,
+            z_scale = getattr(self, "_z_scale_tensor", None)
+            z_in = (z.float() * z_scale).to(z.dtype) if z_scale is not None else z
+            gdn_decode_out(convolved, a, b, z_in.view_as(gated), module.A_log, module.dt_bias,
                 module.norm.weight, state.recurrent, metadata.query_start_loc, metadata.accepted_tokens,
                 metadata.state_indices, metadata.num_seqs, metadata.num_tokens, gated,
                 module.norm.variance_epsilon, 128 ** -.5, 0., self.recurrent_plan.handle)
@@ -723,6 +742,9 @@ class PreparedGDN:
             if not self.fused_recovery_norm:
                 self.output_norm()
         elif self.mode == "decode":
+            z_scale = getattr(self, "_z_scale_tensor", None)
+            if z_scale is not None:
+                scratch.z.copy_((scratch.z.float() * z_scale).to(scratch.z.dtype))
             gdn_decode.run(
                 self.recurrent_binding, eps=self.module.norm.variance_epsilon
             )

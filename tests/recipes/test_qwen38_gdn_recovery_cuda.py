@@ -199,18 +199,20 @@ def test_compilation_sees_every_recovery_store():
     for in_place, precomputed, stores in ((False, False, {"Output", "Delta", "Keys", "Decay"}),
                                          (False, True, {"Output", "Delta"}),
                                          (True, False, {"Output", "State"})):
-        gated = mutated(gdn_recovery._verify_gated, (
-            "Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots", "NumSeqs", "Output",
-            "Delta", "Keys", "Decay", "Queries", "Beta", "Gate", "NormWeight", "NumTokens",
-        ), {
-            "KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "SCALE": 0.1,
-            "WINDOW": 8, "RECORD_WIDTH": 8, "MAX_TOKENS": 8, "SEQUENCES": 1, "TAIL_STEPS": 8,
-            "NORM_EPS": 1e-6, "ROUND_NORMALIZED": True, "BF16_WEIGHT": True,
-            "SILU_GATE": False, "WEIGHT_PER_HEAD": False, "STATE_ALIGNMENT": 4,
-            "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "state_stride": 1,
-            "slot_stride": 1, "gate_stride": 1, "IN_PLACE": in_place, "PRECOMPUTED": precomputed,
-        })
-        assert gated == stores
+        for has_gate_scale in (False, True):
+            gated = mutated(gdn_recovery._verify_gated, (
+                "Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots", "NumSeqs", "Output",
+                "Delta", "Keys", "Decay", "Queries", "Beta", "Gate", "NormWeight", "NumTokens", "GateScale",
+            ), {
+                "KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "SCALE": 0.1,
+                "WINDOW": 8, "RECORD_WIDTH": 8, "MAX_TOKENS": 8, "SEQUENCES": 1, "TAIL_STEPS": 8,
+                "NORM_EPS": 1e-6, "ROUND_NORMALIZED": True, "BF16_WEIGHT": True,
+                "SILU_GATE": False, "WEIGHT_PER_HEAD": False, "STATE_ALIGNMENT": 4,
+                "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "state_stride": 1,
+                "slot_stride": 1, "gate_stride": 1, "IN_PLACE": in_place, "PRECOMPUTED": precomputed,
+                "HAS_GATE_SCALE": has_gate_scale,
+            })
+            assert gated == stores
 
 
 @pytest.mark.parametrize("width", [13, 16])
@@ -496,3 +498,46 @@ def test_fused_gated_verification_zeros_inactive_tail_and_empty_rounds():
         torch.cuda.synchronize()
         assert torch.isfinite(output[:live]).all()
         assert torch.equal(output[live:], torch.zeros_like(output[live:]))
+
+
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+@pytest.mark.parametrize("z_scale", [0.53, 1.97])
+def test_fused_gated_verification_z_scale_matches_prescaled_reference(activation, z_scale):
+    from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+    from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedRecoveredRecurrence
+
+    case = _case((5, 3), packed_inputs=True)
+    initial, metadata = case["initial"], case["metadata"]
+    slots, tokens = case["slots"], case["tokens"]
+    weight = case["weight"].float()
+
+    # Reference: unfused _verify + PreparedGatedRMSNorm with z_scale.
+    _, state_ref = _backing(initial)
+    records_ref = GDNLayerRecords.allocate((3,), slots, torch.device("cuda"), key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
+    recurrence_ref = torch.full((tokens, VALUE_HEADS * 128), float("nan"), device="cuda").bfloat16()
+    gated_ref = torch.full_like(recurrence_ref, float("nan"))
+    PreparedRecoveredRecurrence(
+        mixed_qkv=case["mixed"], a=case["a"], b=case["b"], A_log=case["a_log"],
+        dt_bias=case["dt_bias"], state=state_ref, metadata=metadata, output=recurrence_ref,
+        records=records_ref[3], key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+    )()
+    PreparedGatedRMSNorm(
+        recurrence_ref.view(tokens, VALUE_HEADS, 128), case["z"], weight,
+        gated_ref.view(tokens, VALUE_HEADS, 128), metadata.num_tokens,
+        eps=1e-6, round_normalized=True, activation=activation, z_scale=z_scale,
+    )()
+
+    # Fused _verify_gated with z_scale.
+    _, state_fused = _backing(initial)
+    records_fused = GDNLayerRecords.allocate((3,), slots, torch.device("cuda"), key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
+    gated_fused = torch.full((tokens, VALUE_HEADS * 128), float("nan"), device="cuda").bfloat16()
+    PreparedRecoveredRecurrence(
+        mixed_qkv=case["mixed"], a=case["a"], b=case["b"], A_log=case["a_log"],
+        dt_bias=case["dt_bias"], state=state_fused, metadata=metadata, output=gated_fused,
+        records=records_fused[3], key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+        z=case["z"], norm_weight=weight, norm_eps=1e-6, norm_activation=activation,
+        round_normalized=True, z_scale=z_scale,
+    )()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(gated_fused, gated_ref, rtol=2**-6, atol=2e-2)
+    assert (gated_fused == gated_ref).float().mean() > 0.99

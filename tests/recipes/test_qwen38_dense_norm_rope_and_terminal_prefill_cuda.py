@@ -216,6 +216,109 @@ def test_qk_head_norm_rope_kv_write_compiled_cuda_graph():
     assert torch.equal(v_cache.view(torch.uint8), v_eager.view(torch.uint8))
 
 
+@pytest.mark.parametrize("cache_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize("k_scale,v_scale", [(0.51, 2.20), (2.45, 0.52)])
+@torch.no_grad()
+def test_qk_head_norm_rope_kv_write_epilogue_scales_parity(cache_dtype, k_scale, v_scale):
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.compilation import compile_forward
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm, apply_rotary_pos_emb
+    from hyperflare_recipes.components.head_norm_rope import qk_head_norm_rope_kv_write
+    from hyperflare_recipes.components.paged_attention import PreparedPagedKVWriter
+    from hyperflare_recipes.recipes.qwen38_dense.decoder import rotary_embeddings
+
+    device = torch.device("cuda:0")
+    tokens, heads, kv_heads, dim, page_size = 64, 24, 4, 256, 128
+    q_width, kv_width = heads * dim, kv_heads * dim
+    gen = torch.Generator(device="cpu").manual_seed(808 + int(k_scale * 100))
+    inv_freq = 1.0 / (1e7 ** (torch.arange(0, 64, 2, dtype=torch.float32, device=device) / 64))
+    q_norm = Qwen3_5RMSNorm(dim, eps=1e-6).to(device=device, dtype=torch.float32).eval()
+    k_norm = Qwen3_5RMSNorm(dim, eps=1e-6).to(device=device, dtype=torch.float32).eval()
+    q_norm.weight.data.copy_((torch.randn((dim,), generator=gen) * 0.25).to(device))
+    k_norm.weight.data.copy_((torch.randn((dim,), generator=gen) * 0.25).to(device))
+
+    qgkv = (torch.randn((tokens, 2 * q_width + 2 * kv_width), generator=gen) * 1.2).bfloat16().to(device)
+    query, _, key_flat, value_flat = qgkv.split((q_width, q_width, kv_width, kv_width), dim=-1)
+    query = query.view(tokens, heads, dim)
+    key = key_flat.view(tokens, kv_heads, dim)
+    value = value_flat.view(tokens, kv_heads, dim)
+    positions = torch.arange(tokens, dtype=torch.int64, device=device)
+    cos, sin = rotary_embeddings(positions, inv_freq)
+    slots = torch.arange(tokens, dtype=torch.int64, device=device)
+    slots[-2] = -1
+    slots[-1] = 2 * page_size + 3
+
+    k_scale_t = torch.tensor([k_scale], dtype=torch.float32, device=device)
+    v_scale_t = torch.tensor([v_scale], dtype=torch.float32, device=device)
+    kc_fused = torch.zeros((2, page_size, kv_heads, dim), dtype=cache_dtype, device=device)
+    vc_fused = torch.zeros_like(kc_fused)
+    kc_cache_only = torch.zeros_like(kc_fused)
+    vc_cache_only = torch.zeros_like(kc_fused)
+    q_fused = torch.empty((tokens, heads, dim), dtype=torch.bfloat16, device=device)
+
+    qk_head_norm_rope_kv_write(
+        query, key, value, q_norm.weight, k_norm.weight, cos, sin, slots,
+        q_fused, kc_fused, vc_fused, eps=1e-6, zero_centered=True,
+        k_scale=k_scale_t, v_scale=v_scale_t,
+    )
+    qk_head_norm_rope_kv_write(
+        None, key, value, None, k_norm.weight, cos, sin, slots,
+        None, kc_cache_only, vc_cache_only, eps=1e-6, zero_centered=True,
+        k_scale=k_scale_t, v_scale=v_scale_t,
+    )
+    assert torch.equal(kc_cache_only.view(torch.uint8), kc_fused.view(torch.uint8))
+    assert torch.equal(vc_cache_only.view(torch.uint8), vc_fused.view(torch.uint8))
+
+    # Reference against prescaled key and value.
+    key_scaled = (key.float() * k_scale).bfloat16()
+    value_scaled = (value.float() * v_scale).bfloat16()
+    kc_ref = torch.zeros_like(kc_fused)
+    vc_ref = torch.zeros_like(vc_fused)
+    with PreparationSession(device=device, autotune=False) as session:
+        q_ref, k_ref = apply_rotary_pos_emb(q_norm(query), k_norm(key_scaled), cos, sin)
+        q_ref, k_ref = q_ref.contiguous(), k_ref.contiguous()
+        writer = PreparedPagedKVWriter(
+            k_ref, value_scaled.contiguous(), kc_ref, vc_ref, slots,
+            session=session, name="ref_kv_write_scaled", caller_owned_placeholders=True,
+        ).functional()
+        writer(k_ref, value_scaled.contiguous(), slots)
+
+    assert torch.equal(vc_fused.view(torch.uint8), vc_ref.view(torch.uint8))
+    q_rel = ((q_fused.float() - q_ref.float()).norm() / q_ref.float().norm().clamp_min(1e-6)).item()
+    k_rel = ((kc_fused.float() - kc_ref.float()).norm() / kc_ref.float().norm().clamp_min(1e-6)).item()
+    assert q_rel < 1e-4, f"q_rel={q_rel:.6g}"
+    assert k_rel < 2e-3, f"k_rel={k_rel:.6g}"
+
+    # Compiled + CUDA graph capture with persistent scale tensors.
+    kc_compiled = torch.zeros_like(kc_fused)
+    vc_compiled = torch.zeros_like(vc_fused)
+    q_compiled = torch.empty_like(q_fused)
+
+    def run():
+        q_local = torch.empty_like(q_compiled)
+        qk_head_norm_rope_kv_write(
+            query, key, value, q_norm.weight, k_norm.weight, cos, sin, slots,
+            q_local, kc_compiled, vc_compiled, eps=1e-6, zero_centered=True,
+            k_scale=k_scale_t, v_scale=v_scale_t,
+        )
+        q_compiled.copy_(q_local)
+
+    compiled = compile_forward(run)
+    compiled()
+    kc_compiled.zero_()
+    vc_compiled.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+    allocated = torch.cuda.memory_allocated(device)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated(device) == allocated
+    assert torch.equal(q_compiled, q_fused)
+    assert torch.equal(kc_compiled.view(torch.uint8), kc_fused.view(torch.uint8))
+    assert torch.equal(vc_compiled.view(torch.uint8), vc_fused.view(torch.uint8))
+
+
 @pytest.mark.parametrize("checkpoint,online_mxfp8", [("qwen3.8-27b-qad", True), ("qwen3.8-27b", False)])
 @torch.no_grad()
 def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, online_mxfp8):

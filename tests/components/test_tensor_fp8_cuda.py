@@ -142,3 +142,60 @@ def test_tensor_fp8_group_distinct_weight_scales_cuda_parity(tmp_path, rows, fun
         (quantized.float() @ wb.float().T) * (ws_b * input_scale),
     ), dim=-1)
     torch.testing.assert_close(actual.float().cpu(), expected, rtol=.015, atol=.03)
+
+
+@pytest.mark.parametrize("rows", [8, 128])
+@pytest.mark.parametrize("functional", [False, True])
+@torch.no_grad()
+def test_tensor_fp8_group_epilogue_scales_cuda_parity(tmp_path, rows, functional):
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
+
+    g = torch.Generator().manual_seed(512)
+    wa = torch.randn((256, 256), generator=g).mul(16).to(torch.float8_e4m3fn)
+    wb = torch.randn((128, 256), generator=g).mul(16).to(torch.float8_e4m3fn)
+    input_scale = 0.041
+    ws_a, ws_b = 0.013, 0.025
+    tensors = {
+        "a.weight": wa, "a.weight_scale": torch.tensor(ws_a), "a.input_scale": torch.tensor(input_scale),
+        "b.weight": wb, "b.weight_scale": torch.tensor(ws_b), "b.input_scale": torch.tensor(input_scale),
+    }
+    save_file(tensors, str(tmp_path / "weights.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": sum(t.nbytes for t in tensors.values())},
+        "weight_map": {name: "weights.safetensors" for name in tensors}}))
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {
+        "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {"a": {"quant_algo": "FP8"}, "b": {"quant_algo": "FP8"}}}}))
+    with DirectWeightLoader(inspect_indexed_checkpoint(tmp_path), "cuda:0") as loader:
+        weight = loader.load_linear_group(("a", "b"), epilogue_scales=True)
+    assert isinstance(weight, TensorFP8Weight)
+    assert weight.per_block_scale is False
+    assert weight.partition_scale_ratios is not None
+    assert weight.partition_scale_ratios[0] == 1.0
+    assert weight.partition_scale_ratios[1] == pytest.approx(ws_b / ws_a, rel=1e-6)
+    assert torch.equal(weight.packed.values[:256].cpu().view(torch.uint8), wa.view(torch.uint8))
+    assert torch.equal(weight.packed.values[256:].cpu().view(torch.uint8), wb.view(torch.uint8))
+
+    source = torch.randn((rows, 256), generator=g).mul(8).bfloat16()
+    device_source = source.cuda()
+    output = torch.empty((rows, 384), dtype=torch.bfloat16, device="cuda")
+    with PreparationSession(device=device_source.device, autotune=False, compile_workers=0) as session:
+        projection = TensorFP8Projection(device_source, weight, output, session=session, name="tensor-fp8-epilogue")
+        if functional:
+            projection.functional(session=session)
+    assert projection.per_block_scale is False
+    assert projection.use_scaled_mm == (rows >= 128)
+    if rows >= 128:
+        assert projection.unit_scale.shape == (1,)
+        assert projection.output_scale.shape == (1,)
+    actual = projection(device_source)
+    torch.cuda.synchronize()
+    part_a, part_b = actual.split((256, 128), dim=-1)
+    rescaled = torch.cat((part_a.float(), part_b.float() * weight.partition_scale_ratios[1]), dim=-1)
+    quantized = (source.float() / input_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    expected = torch.cat((
+        (quantized.float() @ wa.float().T) * (ws_a * input_scale),
+        (quantized.float() @ wb.float().T) * (ws_b * input_scale),
+    ), dim=-1)
+    torch.testing.assert_close(rescaled.cpu(), expected, rtol=.015, atol=.03)

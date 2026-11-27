@@ -214,7 +214,7 @@ class ModelWeights:
                 projections[prefix + field] = quantize_bf16_linear_as_mxfp8(combined)
                 del combined
             for name, (parts, row_ranges) in tensor_fp8_attention_groups.items():
-                combined = loader.load_linear_group(parts, row_ranges=row_ranges)
+                combined = loader.load_linear_group(parts, row_ranges=row_ranges, epilogue_scales=True)
                 unique_parts = tuple(dict.fromkeys(parts))
                 expected_rows = sum(
                     tree.get_submodule(part.removeprefix(TEXT_PREFIX + ".")).out_features
@@ -229,8 +229,12 @@ class ModelWeights:
                 raise ValueError("Qwen vocabulary projection shape differs from the model")
             for name, parts in gdn_groups.items():
                 modules = [tree.get_submodule(part.removeprefix(TEXT_PREFIX + ".")) for part in parts]
-                combined = loader.load_linear_group(parts,
-                    temporary=online_mxfp8 and loader.linear_format(parts[0]) == "bfloat16")
+                first_format = loader.linear_format(parts[0])
+                combined = loader.load_linear_group(
+                    parts,
+                    temporary=online_mxfp8 and first_format == "bfloat16",
+                    **({"epilogue_scales": True} if first_format == "tensor_fp8" and name.endswith("in_proj_qkvz") else {}),
+                )
                 shape = tuple(combined.shape) if isinstance(combined, torch.Tensor) else (
                     combined.out_features, combined.in_features)
                 if shape != (sum(module.out_features for module in modules), config.hidden):

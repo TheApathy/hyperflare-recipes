@@ -4,19 +4,41 @@
 
 """Fused gated RMS normalization of recurrent attention outputs before their output projection."""
 
+import math
+
 import torch
 import triton
 import triton.language as tl
 
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, warmup_triton
 from b12x.gemm.blockscaled._quantize import _scale_offset
 
 
+def _prepare_scale_tensor(scale, device, *, name):
+    if scale is None:
+        return None
+    if isinstance(scale, torch.Tensor):
+        if (scale.dtype != torch.float32 or scale.numel() != 1 or scale.ndim > 1
+                or not scale.is_contiguous() or scale.device != device):
+            raise ValueError(f"{name} tensor must be a contiguous 1-element FP32 tensor on {device}")
+        return scale.reshape(1)
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError(f"{name} must be a positive finite float or 1-element FP32 tensor")
+    if float(scale) == 1.0:
+        return None
+    tensor = persistent_copy(torch.tensor([float(scale)], dtype=torch.float32, device=device))
+    record_numeric_tensor(tensor)
+    return tensor
+
+
 @triton.jit
-def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr, HEADS: tl.constexpr,
+def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, GateScale, EPS: tl.constexpr, HEADS: tl.constexpr,
                     DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr,
                     BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False):
+                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False,
+                    HAS_GATE_SCALE: tl.constexpr = False):
     # FP32 RMS normalization per head with configurable gate placement.
     # ROUND_NORMALIZED rounds the normalized values to BF16 before weighting, and BF16_WEIGHT also
     # rounds their product with a BF16 weight, as a module computing in its input dtype does.
@@ -28,6 +50,8 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr
     offset = row * (HEADS * DIM) + head * DIM + column
     hidden = tl.load(Hidden + offset, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(Gate + row.to(tl.int64) * gate_row_stride + head * DIM + column, mask=mask, other=0.0).to(tl.float32)
+    if HAS_GATE_SCALE:
+        gate = gate * tl.load(GateScale)
     gate = gate * tl.sigmoid(gate) if SILU_GATE else tl.sigmoid(gate)
     if not NORM_BEFORE_GATE:
         hidden = hidden * gate
@@ -50,22 +74,26 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr
 
 
 @triton.jit
-def _gated_rms_norm(Hidden, Gate, Weight, Output, Live, gate_row_stride, EPS: tl.constexpr, HEADS: tl.constexpr,
+def _gated_rms_norm(Hidden, Gate, Weight, Output, Live, gate_row_stride, GateScale, EPS: tl.constexpr, HEADS: tl.constexpr,
                     DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr,
                     BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False):
-    offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS, HEADS,
-        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
+                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False,
+                    HAS_GATE_SCALE: tl.constexpr = False):
+    offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, GateScale, EPS, HEADS,
+        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD,
+        HAS_GATE_SCALE)
     tl.store(Output + offset, value, mask=mask)
 
 
 @triton.jit
-def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, Values, ScaleRows, ScaleMma,
+def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, GateScale, Values, ScaleRows, ScaleMma,
                          EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr,
                          ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                         NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr):
-    offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS, HEADS,
-        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
+                         NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr,
+                         HAS_GATE_SCALE: tl.constexpr = False):
+    offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, GateScale, EPS, HEADS,
+        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD,
+        HAS_GATE_SCALE)
     if Output is not None:
         tl.store(Output + offset, value, mask=mask)
     groups: tl.constexpr = HEADS * DIM // 32
@@ -102,7 +130,7 @@ class PreparedGatedRMSNorm:
     """
 
     def __init__(self, hidden, gate, weight, output, live, *, eps, round_normalized=False, activation="sigmoid",
-                 norm_before_gate=True, session=None, name=None, encoded=None):
+                 norm_before_gate=True, session=None, name=None, encoded=None, z_scale=None):
         rows, heads, dim = hidden.shape
         gate_rows_contiguous = gate.stride()[1:] == (dim, 1)
         if output is None and encoded is None:
@@ -116,14 +144,20 @@ class PreparedGatedRMSNorm:
                 or live.shape != (1,) or dim & (dim - 1) or activation not in ("sigmoid", "silu")):
             raise ValueError("gated RMS norm requires BF16 [rows,heads,dim] tensors with contiguous rows "
                              "and a [dim] or [heads,dim] weight")
+        gate_scale = _prepare_scale_tensor(z_scale, hidden.device, name="z_scale")
+        if session is not None and gate_scale is not None:
+            raise ValueError("prepared session gated RMS norm does not support non-unit z_scale")
         self.head_block = min(8, triton.next_power_of_2(heads))
-        self.args = (hidden, gate, weight, output, live, gate.stride(0))
+        # Pass a read-only placeholder tensor when HAS_GATE_SCALE is False so AOTInductor
+        # never emits a None pointer operand for the unused scale argument.
+        gate_scale_arg = weight if gate_scale is None else gate_scale
+        self.args = (hidden, gate, weight, output, live, gate.stride(0), gate_scale_arg)
         self.grid = (rows, triton.cdiv(heads, self.head_block), 1)
         self.options = {"EPS": float(eps), "HEADS": heads, "DIM": dim, "HEAD_BLOCK": self.head_block,
                         "ROUND_NORMALIZED": bool(round_normalized),
                         "BF16_WEIGHT": weight.dtype == torch.bfloat16, "SILU_GATE": activation == "silu",
                         "NORM_BEFORE_GATE": bool(norm_before_gate), "WEIGHT_PER_HEAD": weight.ndim == 2,
-                        "num_warps": 4}
+                        "HAS_GATE_SCALE": gate_scale is not None, "num_warps": 4}
         self.kernel = _gated_rms_norm
         if encoded is not None:
             from b12x.quantization import mxfp8
@@ -145,13 +179,13 @@ class PreparedGatedRMSNorm:
     def functional(self, *, session=None, dynamic_live=False):
         if self.args is None:
             return self
-        hidden, gate, self.weight, output, self.live, _ = self.args[:6]
+        hidden, gate, self.weight, output, self.live, _, self.gate_scale = self.args[:7]
         if dynamic_live:
             self.live = None
         self.output_shape = tuple(hidden.shape)
         self.output_dtype = hidden.dtype
         self.writes_output = output is not None
-        self.encoded = len(self.args) > 6
+        self.encoded = len(self.args) > 7
         self.args = None
         return self
 
@@ -166,7 +200,7 @@ class PreparedGatedRMSNorm:
             live = self.live if live is None else live
             if live is None:
                 raise ValueError("functional gated norm requires a live count")
-            args = (hidden, gate, self.weight, output, live, gate.stride(0))
+            args = (hidden, gate, self.weight, output, live, gate.stride(0), self.gate_scale)
             if self.encoded:
                 if encoded_bases is None:
                     raise ValueError("functional encoded gated norm requires destination bases")

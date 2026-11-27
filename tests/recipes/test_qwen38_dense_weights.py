@@ -366,3 +366,139 @@ def test_tensor_fp8_attention_group_eligibility(q_is, k_is, v_is, expected_key):
         else:
             assert parts == (prefix + "k_proj", prefix + "v_proj")
             assert ranges is None
+
+
+def test_qwen38_dense_load_enables_epilogue_scales_for_tensor_fp8_gdn_and_attention(tmp_path, monkeypatch):
+    from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
+
+    config = Qwen3_5TextConfig(
+        hidden_size=128, intermediate_size=256, num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=2, num_key_value_heads=1,
+        linear_num_key_heads=16, linear_num_value_heads=48, vocab_size=128, head_dim=256,
+    )
+    gdn_prefix = f"{TEXT_PREFIX}.layers.0.linear_attn.in_proj_"
+    attn_prefix = f"{TEXT_PREFIX}.layers.1.self_attn."
+    quantization = {
+        gdn_prefix + "qkv": {"quant_algo": "FP8"},
+        gdn_prefix + "z": {"quant_algo": "FP8"},
+        attn_prefix + "q_proj": {"quant_algo": "FP8"},
+        attn_prefix + "k_proj": {"quant_algo": "FP8"},
+        attn_prefix + "v_proj": {"quant_algo": "FP8"},
+    }
+    raw = dict(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config=config.to_dict(),
+        quantization_config=dict(quant_method="modelopt", quant_algo="MIXED_PRECISION", quantized_layers=quantization),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    tree = canonical_tree(Qwen3_5TextModel, config)
+    sources = {TEXT_PREFIX + "." + name: torch.zeros(parameter.shape, dtype=torch.bfloat16)
+               for name, parameter in tree.named_parameters()}
+    sources["lm_head.weight"] = torch.ones((128, 128), dtype=torch.bfloat16)
+    scales = {
+        gdn_prefix + "qkv": 0.002, gdn_prefix + "z": 0.003,
+        attn_prefix + "q_proj": 0.002, attn_prefix + "k_proj": 0.0015, attn_prefix + "v_proj": 0.0035,
+    }
+    for prefix, ws in scales.items():
+        sources[prefix + ".weight"] = torch.zeros(sources[prefix + ".weight"].shape, dtype=torch.float8_e4m3fn)
+        sources[prefix + ".weight_scale"] = torch.tensor(ws, dtype=torch.float32)
+        sources[prefix + ".input_scale"] = torch.tensor(0.11, dtype=torch.float32)
+    manifest = SimpleNamespace(
+        snapshot=tmp_path, metadata_path=tmp_path,
+        tensors={
+            name: SimpleNamespace(
+                shape=tensor.shape,
+                dtype="F8_E4M3" if tensor.dtype == torch.float8_e4m3fn else "BF16" if tensor.dtype == torch.bfloat16 else "F32",
+            )
+            for name, tensor in sources.items()
+        },
+    )
+
+    def enter(loader):
+        loader._sources = sources
+        loader._session = SimpleNamespace(flush=lambda: None)
+        loader._copy = lambda dst, src, **kwargs: dst.copy_(src)
+        return loader
+
+    monkeypatch.setattr(DirectWeightLoader, "__enter__", enter)
+    monkeypatch.setattr(DirectWeightLoader, "__exit__", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+
+    calls = []
+    original = DirectWeightLoader.load_linear_group
+
+    def spy(loader, parts, **kwargs):
+        calls.append((tuple(parts), dict(kwargs)))
+        if any(part in quantization for part in parts):
+            row_ranges = kwargs.get("row_ranges")
+            if row_ranges is None:
+                rows = sum(sources[part + ".weight"].shape[0] for part in parts)
+            else:
+                rows = sum(
+                    sources[part + ".weight"].shape[0] if rr is None else rr[1] - rr[0]
+                    for part, rr in zip(parts, row_ranges, strict=True)
+                )
+            return SimpleNamespace(out_features=rows, in_features=sources[parts[0] + ".weight"].shape[1])
+        return original(loader, parts, **kwargs)
+
+    monkeypatch.setattr(DirectWeightLoader, "load_linear_group", spy)
+    loaded = weights.ModelWeights.load(manifest, "cpu")
+    assert "layers.0.linear_attn.in_proj_qkvz" in loaded.projections
+    assert "layers.1.self_attn.qgkv_proj" in loaded.projections
+    qkvz_calls = [kwargs for parts, kwargs in calls if parts == (gdn_prefix + "qkv", gdn_prefix + "z")]
+    qgkv_calls = [kwargs for parts, kwargs in calls if attn_prefix + "k_proj" in parts and attn_prefix + "v_proj" in parts]
+    assert qkvz_calls == [{"temporary": False, "epilogue_scales": True}]
+    assert len(qgkv_calls) == 1 and qgkv_calls[0]["epilogue_scales"] is True
+
+
+def test_qwen38_27b_nvfp4_snapshot_tensor_fp8_groups_lower_to_scalar_epilogue():
+    import os
+    from pathlib import Path
+    from safetensors import safe_open
+    from hyperflare_recipes.components.tensor_fp8 import EPILOGUE_SCALE_MAX, EPILOGUE_SCALE_MIN
+
+    snap_env = os.environ.get("FLARE_TEST_QWEN38_27B_SNAPSHOT")
+    if not snap_env:
+        pytest.skip("FLARE_TEST_QWEN38_27B_SNAPSHOT is not set")
+    snap = Path(snap_env)
+    if not (snap / "config.json").is_file() or not (snap / "model.safetensors.index.json").is_file():
+        pytest.skip("local nvidia/Qwen3.8-27B-NVFP4 snapshot not present")
+    raw = json.loads((snap / "config.json").read_text())
+    index = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
+    layers = raw["text_config"]["layer_types"]
+    needed = []
+    for i, kind in enumerate(layers):
+        if kind == "linear_attention":
+            for f in ("qkv", "z"):
+                for s in ("weight_scale", "input_scale"):
+                    needed.append(f"{TEXT_PREFIX}.layers.{i}.linear_attn.in_proj_{f}.{s}")
+        else:
+            for f in ("q_proj", "k_proj", "v_proj"):
+                for s in ("weight_scale", "input_scale"):
+                    needed.append(f"{TEXT_PREFIX}.layers.{i}.self_attn.{f}.{s}")
+    by_shard = {}
+    for key in needed:
+        by_shard.setdefault(index[key], []).append(key)
+    scalars = {}
+    for shard, keys in by_shard.items():
+        with safe_open(snap / shard, framework="pt", device="cpu") as handle:
+            for key in keys:
+                scalars[key] = float(handle.get_tensor(key).item())
+    gdn_count = attn_count = 0
+    for i, kind in enumerate(layers):
+        if kind == "linear_attention":
+            p = f"{TEXT_PREFIX}.layers.{i}.linear_attn.in_proj_"
+            assert scalars[p + "qkv.input_scale"] == scalars[p + "z.input_scale"]
+            ratio = scalars[p + "z.weight_scale"] / scalars[p + "qkv.weight_scale"]
+            assert EPILOGUE_SCALE_MIN <= ratio <= EPILOGUE_SCALE_MAX
+            gdn_count += 1
+        else:
+            p = f"{TEXT_PREFIX}.layers.{i}.self_attn."
+            assert scalars[p + "q_proj.input_scale"] == scalars[p + "k_proj.input_scale"] == scalars[p + "v_proj.input_scale"]
+            k_ratio = scalars[p + "k_proj.weight_scale"] / scalars[p + "q_proj.weight_scale"]
+            v_ratio = scalars[p + "v_proj.weight_scale"] / scalars[p + "q_proj.weight_scale"]
+            assert EPILOGUE_SCALE_MIN <= k_ratio <= EPILOGUE_SCALE_MAX
+            assert EPILOGUE_SCALE_MIN <= v_ratio <= EPILOGUE_SCALE_MAX
+            attn_count += 1
+    assert gdn_count == 48 and attn_count == 16

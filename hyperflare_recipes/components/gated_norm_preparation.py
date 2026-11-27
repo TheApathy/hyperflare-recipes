@@ -33,7 +33,7 @@ def _launch_arguments(tensors, q, warps):
     options = dict(q.options, num_warps=warps)
     hidden, gate = tensors[:2]
     grid = (hidden.shape[0], triton.cdiv(hidden.shape[1], options["HEAD_BLOCK"]), 1)
-    return (*tensors, gate.stride(0)), options, grid
+    return (*tensors, gate.stride(0), tensors[2]), options, grid
 
 
 @program_cache(scope="preparation")

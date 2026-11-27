@@ -215,3 +215,66 @@ def test_functional_gated_norm_replay_uses_runtime_live_count():
         reference()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert not actual[count:].any()
+
+
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+@pytest.mark.parametrize("z_scale", [0.53, 1.97])
+def test_gated_norm_z_scale_matches_prescaled_gate_and_compiles_once(activation, z_scale):
+    from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+    from ignition.preparation.compilation import compile_forward
+
+    generator = torch.Generator(device="cuda").manual_seed(64 + int(z_scale * 100))
+    rows, heads, dim = 64, 48, 128
+    hidden = torch.randn((rows, heads, dim), generator=generator, device="cuda").bfloat16()
+    packed = torch.randn((rows, 16384), generator=generator, device="cuda").bfloat16()
+    gate = packed[:, 10240:].view(rows, heads, dim)
+    weight = (1 + 0.25 * torch.randn(dim, generator=generator, device="cuda")).float()
+    live = torch.tensor([50], dtype=torch.int32, device="cuda")
+
+    output_eager = torch.full_like(hidden, float("nan"))
+    PreparedGatedRMSNorm(
+        hidden, gate, weight, output_eager, live,
+        eps=1e-6, round_normalized=True, activation=activation, z_scale=z_scale,
+    )()
+
+    # Exact FP32 reference: scale gate in FP32 before silu/sigmoid.
+    x = hidden[:50].float()
+    weighted = weight * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)).bfloat16()
+    g = gate[:50].float() * z_scale
+    expected = (weighted * (g * torch.sigmoid(g) if activation == "silu" else torch.sigmoid(g))).bfloat16()
+    torch.testing.assert_close(output_eager[:50], expected, rtol=2**-6, atol=4e-3)
+    assert (output_eager[:50] == expected).float().mean() > 0.9999
+    assert not output_eager[50:].any()
+
+    # Functional + compile_forward + CUDA graph replay across two distinct z_scale layers.
+    norm_a = PreparedGatedRMSNorm(
+        hidden, gate, weight, torch.empty_like(hidden), live,
+        eps=1e-6, round_normalized=True, activation=activation, z_scale=z_scale,
+    ).functional(dynamic_live=True)
+    norm_b = PreparedGatedRMSNorm(
+        hidden, gate, weight, torch.empty_like(hidden), live,
+        eps=1e-6, round_normalized=True, activation=activation, z_scale=1.0 / z_scale,
+    ).functional(dynamic_live=True)
+    out_a = torch.empty_like(hidden)
+    out_b = torch.empty_like(hidden)
+
+    def run():
+        out_a.copy_(norm_a(hidden, gate, live=live))
+        out_b.copy_(norm_b(hidden, gate, live=live))
+
+    compiled = compile_forward(run)
+    compiled()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+    allocated = torch.cuda.memory_allocated()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == allocated
+    torch.testing.assert_close(out_a, output_eager, rtol=0, atol=0)
+    ref_b = torch.empty_like(hidden)
+    PreparedGatedRMSNorm(
+        hidden, gate, weight, ref_b, live,
+        eps=1e-6, round_normalized=True, activation=activation, z_scale=1.0 / z_scale,
+    )()
+    torch.testing.assert_close(out_b, ref_b, rtol=0, atol=0)

@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property
-from math import prod
+from math import isfinite, prod
 import json
 import sys
 import weakref
@@ -876,10 +876,15 @@ class DirectWeightLoader:
             self._tensor_fp8_scalar_bits(prefix, "input_scale"),
         )
 
-    def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False):
+    def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False,
+                               epilogue_scales=False):
         import torch
         from b12x.gemm.blockscaled import pack_weight
-        from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
+        from hyperflare_recipes.components.tensor_fp8 import (
+            EPILOGUE_SCALE_MAX,
+            EPILOGUE_SCALE_MIN,
+            TensorFP8Weight,
+        )
 
         prefixes = tuple(prefixes)
         ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
@@ -888,7 +893,9 @@ class DirectWeightLoader:
         input_scale_bits = self._tensor_fp8_input_scale(prefixes[0])
         if any(self._tensor_fp8_input_scale(prefix) != input_scale_bits for prefix in prefixes[1:]):
             raise ValueError("fused tensor-FP8 projections require bitwise-identical activation scales")
-        same_weight_scale = len({self._tensor_fp8_scalar_bits(prefix, "weight_scale") for prefix in prefixes}) == 1
+        weight_scale_bits = {prefix: self._tensor_fp8_scalar_bits(prefix, "weight_scale")
+                             for prefix in dict.fromkeys(prefixes)}
+        same_weight_scale = len(set(weight_scale_bits.values())) == 1
         parts = []
         logical_k = None
         for prefix, row_range in zip(prefixes, ranges, strict=True):
@@ -902,7 +909,8 @@ class DirectWeightLoader:
             elif c1 - c0 != logical_k:
                 raise ValueError("fused tensor-FP8 projections must share input width")
             parts.append((prefix, source, r0, r1, c0, c1))
-        if not same_weight_scale and (logical_k % 128 or any((r1 - r0) % 128 for _, _, r0, r1, _, _ in parts)):
+        block_aligned = logical_k % 128 == 0 and all((r1 - r0) % 128 == 0 for _, _, r0, r1, _, _ in parts)
+        if not same_weight_scale and not epilogue_scales and not block_aligned:
             raise ValueError(
                 "fused tensor-FP8 projections with distinct weight scales require 128-aligned rows and columns"
             )
@@ -953,6 +961,24 @@ class DirectWeightLoader:
                 combined_scale = persistent_copy(combined_scale)
             packed = pack_weight(values, combined_scale, recipe="tensor_fp8", allocate=allocate)
             return TensorFP8Weight(packed, input_scale)
+        if epilogue_scales:
+            base_bits = weight_scale_bits[prefixes[0]]
+            base_scale = weight_scale_tensors[prefixes[0]].reshape(())
+            ratios = tuple(
+                1.0 if weight_scale_bits[prefix] == base_bits
+                else float((weight_scale_tensors[prefix].reshape(()) / base_scale).item())
+                for prefix in prefixes
+            )
+            if all(isfinite(ratio) and EPILOGUE_SCALE_MIN <= ratio <= EPILOGUE_SCALE_MAX for ratio in ratios):
+                combined_scale = base_scale * input_scale
+                if not temporary:
+                    combined_scale = persistent_copy(combined_scale)
+                packed = pack_weight(values, combined_scale, recipe="tensor_fp8", allocate=allocate)
+                return TensorFP8Weight(packed, input_scale, partition_scale_ratios=ratios)
+            if not block_aligned:
+                raise ValueError(
+                    "fused tensor-FP8 projections with distinct weight scales require 128-aligned rows and columns"
+                )
         unit_scale = torch.ones((), dtype=torch.float32, device=self.device)
         if not temporary:
             unit_scale = persistent_copy(unit_scale)
@@ -1124,7 +1150,8 @@ class DirectWeightLoader:
             packing=str(target.dtype).removeprefix("torch."))
         return target
 
-    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale", temporary=False):
+    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale",
+                          temporary=False, epilogue_scales=False):
         """Pack compatible projection rows without changing their quantization."""
         self._require_open()
         prefixes = tuple(prefixes)
@@ -1134,6 +1161,8 @@ class DirectWeightLoader:
         if not formats or len(set(formats)) != 1:
             raise ValueError("fused projections must use the same quantization format")
         fmt = formats[0]
+        if epilogue_scales and fmt != "tensor_fp8":
+            raise ValueError("epilogue_scales is only supported for tensor-FP8 projection groups")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         empty = torch.empty if temporary else persistent_empty
@@ -1189,7 +1218,7 @@ class DirectWeightLoader:
             return values if scales is None else BlockFP8Weight(values, scales)
         if fmt == "tensor_fp8":
             return self._load_tensor_fp8_group(prefixes, row_ranges=tuple(row_ranges), columns=column_range,
-                                               temporary=temporary)
+                                               temporary=temporary, epilogue_scales=epilogue_scales)
         if fmt == "nvfp4":
             return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range, temporary=temporary)
         if fmt in ("iq2_xxs", "q8_0"):

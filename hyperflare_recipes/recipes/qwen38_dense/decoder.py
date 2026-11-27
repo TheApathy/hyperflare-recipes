@@ -23,7 +23,9 @@ from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.head_norm_rope import qk_head_norm_rope_kv_write
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.quantization import linear_format
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import PAGE_TOKENS, rotary_axes, rotary_sections
 
@@ -225,7 +227,18 @@ class FullAttention(torch.nn.Module):
         prefix = f"layers.{layer}.self_attn."
         packed = prefix + "qgkv_proj" in weights.projections
         self.packed = packed
+        k_scale = 1.0
+        v_scale = 1.0
         if packed:
+            qgkv_weight = weights.projections[prefix + "qgkv_proj"]
+            if isinstance(qgkv_weight, TensorFP8Weight) and qgkv_weight.partition_scale_ratios is not None:
+                ratios = qgkv_weight.partition_scale_ratios
+                if len(ratios) != 2 * self.heads + 2 or any(r != 1.0 for r in ratios[:-2]):
+                    raise ValueError(
+                        "fused attention qgkv_proj epilogue scale ratios must have unit Q/gate ratios "
+                        "followed by (k_scale, v_scale)"
+                    )
+                k_scale, v_scale = float(ratios[-2]), float(ratios[-1])
             q_width, kv_width = self.heads * self.dim, self.kv_heads * self.dim
             qgkv = empty("qgkv", 2 * q_width + 2 * kv_width)
             query, gate, key, value = qgkv.split((q_width, q_width, kv_width, kv_width), dim=-1)
@@ -236,6 +249,12 @@ class FullAttention(torch.nn.Module):
                 qg = empty("qg", 2 * self.heads * self.dim)
                 query, gate = qg.view(tokens, self.heads, 2 * self.dim).chunk(2, dim=-1)
             if prefix + "kv_proj" in weights.projections:
+                kv_weight = weights.projections[prefix + "kv_proj"]
+                if isinstance(kv_weight, TensorFP8Weight) and kv_weight.partition_scale_ratios is not None:
+                    ratios = kv_weight.partition_scale_ratios
+                    if len(ratios) != 2 or ratios[0] != 1.0:
+                        raise ValueError("fused attention kv_proj epilogue scale ratios must be (1.0, v_scale)")
+                    v_scale = float(ratios[1])
                 kv = empty("kv", 2 * self.kv_heads * self.dim)
                 key, value = kv.chunk(2, dim=-1)
                 inputs = (("kv_proj", source, kv),)
@@ -244,6 +263,14 @@ class FullAttention(torch.nn.Module):
                 inputs = (("k_proj", source, key), ("v_proj", source, value))
             if not self.cache_only:
                 inputs = (("q_proj", source, qg), *inputs)
+        self._k_scale = None
+        if k_scale != 1.0:
+            self._k_scale = persistent_copy(torch.tensor([k_scale], dtype=torch.float32, device=device))
+            record_numeric_tensor(self._k_scale)
+        self._v_scale = None
+        if v_scale != 1.0:
+            self._v_scale = persistent_copy(torch.tensor([v_scale], dtype=torch.float32, device=device))
+            record_numeric_tensor(self._v_scale)
         query_dtype = _attention_query_dtype(source, metadata, mode, self.dim)
         self.query_dtype = query_dtype
         def projection(field, inputs, output):
@@ -339,6 +366,8 @@ class FullAttention(torch.nn.Module):
                 self.value_cache,
                 eps=self.canonical.k_norm.eps,
                 zero_centered=self._qk_norm_zero_centered,
+                k_scale=self._k_scale,
+                v_scale=self._v_scale,
             )
             return None, None, None
         q = torch.empty((tokens, heads, dim), dtype=self.query_dtype, device=hidden_states.device)
@@ -356,6 +385,8 @@ class FullAttention(torch.nn.Module):
             self.value_cache,
             eps=self.canonical.q_norm.eps,
             zero_centered=self._qk_norm_zero_centered,
+            k_scale=self._k_scale,
+            v_scale=self._v_scale,
         )
         if lengths is None:
             lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).to(m.lengths.dtype)

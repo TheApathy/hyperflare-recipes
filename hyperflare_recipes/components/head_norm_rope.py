@@ -1,5 +1,7 @@
 """Headwise RMS normalization and partial NeoX rotary embeddings into fixed outputs."""
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -211,11 +213,13 @@ def _qk_head_norm_rope_kv_write(
     COS_STRIDE, SIN_STRIDE,
     CACHE_PAGE_STRIDE, CACHE_TOK_STRIDE, CACHE_HEAD_STRIDE,
     SLOT_CAPACITY,
+    K_SCALE, V_SCALE,
     Q_ROWS: tl.constexpr, K_ROWS: tl.constexpr,
     Q_BLOCKS: tl.constexpr,
     Q_HEADS: tl.constexpr, KV_HEADS: tl.constexpr, WIDTH: tl.constexpr,
     ROTARY: tl.constexpr, PAGE_SIZE: tl.constexpr, EPS: tl.constexpr,
     ZERO_CENTERED: tl.constexpr, BLOCK_ROWS: tl.constexpr,
+    HAS_K_SCALE: tl.constexpr = False, HAS_V_SCALE: tl.constexpr = False,
 ):
     """Fused Q/K headwise RMSNorm, partial NeoX RoPE, and paged KV cache append."""
     pid = tl.program_id(0)
@@ -259,6 +263,8 @@ def _qk_head_norm_rope_kv_write(
         active_2d = active[:, None]
         src_ptr = K_SRC + token[:, None].to(tl.int64) * K_TOK_STRIDE + k_head[:, None] * K_HEAD_STRIDE + cols[None, :]
         values = tl.load(src_ptr, mask=active_2d, other=0.0).to(tl.float32)
+        if HAS_K_SCALE:
+            values = (values * tl.load(K_SCALE)).to(tl.bfloat16).to(tl.float32)
         gains = tl.load(KW + cols).to(tl.float32)
         if ZERO_CENTERED:
             gains = gains + 1.0
@@ -284,7 +290,10 @@ def _qk_head_norm_rope_kv_write(
         )
         tl.store(K_CACHE + cache_off, result.to(tl.bfloat16).to(K_CACHE.dtype.element_ty), mask=active_2d)
         v_ptr = V_SRC + token[:, None].to(tl.int64) * V_TOK_STRIDE + k_head[:, None] * V_HEAD_STRIDE + cols[None, :]
-        v_vals = tl.load(v_ptr, mask=active_2d, other=0.0)
+        if HAS_V_SCALE:
+            v_vals = (tl.load(v_ptr, mask=active_2d, other=0.0).to(tl.float32) * tl.load(V_SCALE)).to(tl.bfloat16)
+        else:
+            v_vals = tl.load(v_ptr, mask=active_2d, other=0.0)
         tl.store(V_CACHE + cache_off, v_vals.to(V_CACHE.dtype.element_ty), mask=active_2d)
 
 
@@ -297,10 +306,12 @@ def _k_head_norm_rope_kv_write(
     COS_STRIDE, SIN_STRIDE,
     CACHE_PAGE_STRIDE, CACHE_TOK_STRIDE, CACHE_HEAD_STRIDE,
     SLOT_CAPACITY,
+    K_SCALE, V_SCALE,
     K_ROWS: tl.constexpr,
     KV_HEADS: tl.constexpr, WIDTH: tl.constexpr,
     ROTARY: tl.constexpr, PAGE_SIZE: tl.constexpr, EPS: tl.constexpr,
     ZERO_CENTERED: tl.constexpr, BLOCK_ROWS: tl.constexpr,
+    HAS_K_SCALE: tl.constexpr = False, HAS_V_SCALE: tl.constexpr = False,
 ):
     """Cache-only K headwise RMSNorm, partial NeoX RoPE, and paged KV cache append."""
     pid = tl.program_id(0)
@@ -319,6 +330,8 @@ def _k_head_norm_rope_kv_write(
     active_2d = active[:, None]
     src_ptr = K_SRC + token[:, None].to(tl.int64) * K_TOK_STRIDE + k_head[:, None] * K_HEAD_STRIDE + cols[None, :]
     values = tl.load(src_ptr, mask=active_2d, other=0.0).to(tl.float32)
+    if HAS_K_SCALE:
+        values = (values * tl.load(K_SCALE)).to(tl.bfloat16).to(tl.float32)
     gains = tl.load(KW + cols).to(tl.float32)
     if ZERO_CENTERED:
         gains = gains + 1.0
@@ -344,8 +357,26 @@ def _k_head_norm_rope_kv_write(
     )
     tl.store(K_CACHE + cache_off, result.to(tl.bfloat16).to(K_CACHE.dtype.element_ty), mask=active_2d)
     v_ptr = V_SRC + token[:, None].to(tl.int64) * V_TOK_STRIDE + k_head[:, None] * V_HEAD_STRIDE + cols[None, :]
-    v_vals = tl.load(v_ptr, mask=active_2d, other=0.0)
+    if HAS_V_SCALE:
+        v_vals = (tl.load(v_ptr, mask=active_2d, other=0.0).to(tl.float32) * tl.load(V_SCALE)).to(tl.bfloat16)
+    else:
+        v_vals = tl.load(v_ptr, mask=active_2d, other=0.0)
     tl.store(V_CACHE + cache_off, v_vals.to(V_CACHE.dtype.element_ty), mask=active_2d)
+
+
+def _resolve_scale_operand(scale, fallback: torch.Tensor, device: torch.device, *, name: str) -> tuple[bool, torch.Tensor]:
+    if scale is None:
+        return False, fallback
+    if isinstance(scale, torch.Tensor):
+        if (scale.dtype != torch.float32 or scale.numel() != 1 or scale.ndim > 1
+                or not scale.is_contiguous() or scale.device != device):
+            raise ValueError(f"{name} tensor must be a contiguous 1-element FP32 tensor on {device}")
+        return True, scale.reshape(1)
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError(f"{name} must be a positive finite float or 1-element FP32 tensor")
+    if float(scale) == 1.0:
+        return False, fallback
+    return True, torch.tensor([float(scale)], dtype=torch.float32, device=device)
 
 
 def qk_head_norm_rope_kv_write(
@@ -363,6 +394,8 @@ def qk_head_norm_rope_kv_write(
     *,
     eps: float,
     zero_centered: bool = True,
+    k_scale: float | torch.Tensor | None = None,
+    v_scale: float | torch.Tensor | None = None,
 ) -> None:
     """Fused Q/K headwise RMSNorm, partial NeoX RoPE, and paged KV cache write in one launch.
 
@@ -453,6 +486,8 @@ def qk_head_norm_rope_kv_write(
         operands.extend((query, q_weight, q_out))
     if any(tensor.device != device for tensor in operands):
         raise ValueError("qk_head_norm_rope_kv_write operands must reside on the same device")
+    has_k_scale, k_scale_arg = _resolve_scale_operand(k_scale, k_weight, device, name="k_scale")
+    has_v_scale, v_scale_arg = _resolve_scale_operand(v_scale, k_weight, device, name="v_scale")
 
     rotary_dim = cosine.shape[1]
     page_size = k_cache.shape[1]
@@ -481,6 +516,8 @@ def qk_head_norm_rope_kv_write(
             k_cache.stride(1),
             k_cache.stride(2),
             slot_capacity,
+            k_scale_arg,
+            v_scale_arg,
             K_ROWS=k_rows,
             KV_HEADS=kv_heads,
             WIDTH=head_dim,
@@ -489,6 +526,8 @@ def qk_head_norm_rope_kv_write(
             EPS=float(eps),
             ZERO_CENTERED=bool(zero_centered),
             BLOCK_ROWS=block_rows,
+            HAS_K_SCALE=has_k_scale,
+            HAS_V_SCALE=has_v_scale,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -521,6 +560,8 @@ def qk_head_norm_rope_kv_write(
         k_cache.stride(1),
         k_cache.stride(2),
         slot_capacity,
+        k_scale_arg,
+        v_scale_arg,
         Q_ROWS=q_rows,
         K_ROWS=k_rows,
         Q_BLOCKS=q_blocks,
@@ -532,6 +573,8 @@ def qk_head_norm_rope_kv_write(
         EPS=float(eps),
         ZERO_CENTERED=bool(zero_centered),
         BLOCK_ROWS=block_rows,
+        HAS_K_SCALE=has_k_scale,
+        HAS_V_SCALE=has_v_scale,
         num_warps=4,
         enable_fp_fusion=False,
     )

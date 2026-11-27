@@ -4,6 +4,7 @@
 """Prepared tensor-scaled FP8 projections with checkpoint activation calibration."""
 
 from dataclasses import dataclass
+import math
 
 import torch
 from b12x.gemm import blockscaled
@@ -16,6 +17,9 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 
 _SCALED_MM_MIN_ROWS = 128
+# Safe BF16 intermediate range for deferring distinct partition weight scales to FP32 consumer epilogues.
+EPILOGUE_SCALE_MIN = 0.125
+EPILOGUE_SCALE_MAX = 8.0
 
 
 @torch.library.custom_op("flare::tensor_fp8_scaled_mm_out", mutates_args=("out",))
@@ -36,6 +40,17 @@ class TensorFP8Weight:
     packed: object
     input_scale: torch.Tensor
     per_block_scale: bool = False
+    partition_scale_ratios: tuple[float, ...] | None = None
+
+    def __post_init__(self):
+        if self.partition_scale_ratios is not None:
+            if self.per_block_scale:
+                raise ValueError("tensor-FP8 weight cannot combine per_block_scale with partition_scale_ratios")
+            if (not isinstance(self.partition_scale_ratios, tuple)
+                    or not self.partition_scale_ratios
+                    or any(type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio <= 0
+                           for ratio in self.partition_scale_ratios)):
+                raise ValueError("partition_scale_ratios must be a nonempty tuple of positive finite floats")
 
     @property
     def in_features(self) -> int:
