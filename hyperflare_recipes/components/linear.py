@@ -223,6 +223,7 @@ class QuantizedProjection:
         workspace: ScratchArena | torch.Tensor | None = None,
         mxfp8_min_amax: float | None = None,
         encoded=None,
+        encoded_nvfp4=None,
         rhs_prefetch_ready: bool = False,
         allow_bf16_atomic_reduction: bool | None = None,
         buffers=None,
@@ -261,9 +262,130 @@ class QuantizedProjection:
         self.preparation_arena = workspace if isinstance(workspace, ScratchArena) else None
         self.encoded = self.quantizer_plan = None
         self.encoded_layout = None
+        self.encoded_nvfp4 = None
+        self.encoded_nvfp4_layout = None
+        self.nvfp4_shape = None
         self.sm103 = sm103_projection.is_sm103(source.device)
         if source_activation != "identity" and (self.sm103 or not isinstance(weight, NVFP4LinearWeight)):
             raise ValueError("rounded SwiGLU projection requires b12x NVFP4 execution")
+        if encoded_nvfp4 is not None:
+            from b12x._lib.intrinsics.reference import as_grouped_scale_view
+            from .rms_norm import NVFP4Encoded, nvfp4_scale_storage_size
+
+            if (self.sm103 or not isinstance(weight, NVFP4LinearWeight)
+                    or self.activation_scale is None
+                    or mxfp8_min_amax is not None or encoded is not None
+                    or source_activation != "identity"
+                    or activation_mode not in ("auto", "quantized")
+                    or not isinstance(encoded_nvfp4, NVFP4Encoded)
+                    or source.ndim != 2 or source.shape[0] <= 0
+                    or source.shape[1] != weight.in_features
+                    or weight.padded_in_features != source.shape[1]
+                    or source.shape[1] % 128 != 0 or weight.out_features % 8 != 0
+                    or output.shape != (source.shape[0], weight.out_features)
+                    or output.dtype != torch.bfloat16 or not output.is_contiguous()
+                    or output.device != source.device):
+                raise ValueError("prepared pre-quantized NVFP4 projection requires non-SM103 NVFP4 weights "
+                                 "with activation_global_scale, K divisible by 128, N divisible by 8, "
+                                 "contiguous BF16 output, and NVFP4Encoded operands")
+            rows, columns = source.shape
+            scale_bytes = nvfp4_scale_storage_size(rows, columns)
+            enc_values, enc_scales, enc_alpha = encoded_nvfp4
+            if (enc_values.shape != (rows, columns // 2) or enc_values.dtype != torch.uint8
+                    or not enc_values.is_contiguous() or enc_values.device != source.device
+                    or enc_scales.shape != (scale_bytes,) or enc_scales.dtype != torch.uint8
+                    or not enc_scales.is_contiguous() or enc_scales.device != source.device
+                    or enc_alpha.shape != (1,) or enc_alpha.dtype != torch.float32
+                    or not enc_alpha.is_contiguous() or enc_alpha.device != source.device):
+                raise ValueError("pre-quantized NVFP4 activation operands differ from the expected geometry or dtype")
+            self.activation_mode = "quantized"
+            self.nvfp4_shape = (rows, columns, weight.out_features)
+            self.encoded_nvfp4 = encoded_nvfp4
+            self.parts = weight.values, weight.scale_mma, weight.global_scale
+            for tensor in (*self.parts, self.activation_scale):
+                if tensor is not None:
+                    record_numeric_tensor(tensor)
+
+            lhs_scale_mma = as_grouped_scale_view(enc_scales.view(1, -1), rows, columns)
+            raw_source = enc_values.view(rows, columns // 2, 1), lhs_scale_mma
+            raw_weight = weight.values.view(weight.out_features, columns // 2, 1), weight.scale_mma
+            raw_output = output.view(rows, weight.out_features, 1)
+            query = blockscaled.query_from_call(
+                raw_source, raw_weight, out=raw_output, alpha=enc_alpha,
+                ab_dtype="float4_e2m1fn", sf_dtype="float8_e4m3fn", sf_vec_size=16,
+                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+            )
+            if workspace is None or isinstance(workspace, ScratchArena):
+                query = replace(query, workspace_form="provided", workspace_nbytes=None)
+            else:
+                if (not isinstance(workspace, torch.Tensor) or workspace.dtype != torch.uint8
+                        or workspace.ndim != 1 or not workspace.is_contiguous()
+                        or workspace.device != source.device or workspace.numel() % 4 != 0):
+                    raise ValueError("pre-quantized NVFP4 projection workspace must be contiguous "
+                                     "4-byte-aligned uint8 storage")
+                query = replace(query, workspace_form="provided", workspace_nbytes=workspace.numel())
+            self.plan = blockscaled.plan(query)
+
+            def selected_workspace(nbytes=None):
+                if nbytes is None:
+                    nbytes = self.plan.memory_requirements().scratch_nbytes
+                return scratch_storage(workspace, nbytes=nbytes, device=source.device)
+
+            def state_workspace_nbytes(state):
+                lowering = getattr(getattr(state, "core", None), "lowering", None)
+                if lowering is None:
+                    return 0
+                policy = lowering.policy
+                if policy.split_k_slices > 1 and not policy.split_k_atomic_bf16:
+                    return policy.split_k_slices * lowering.m * lowering.n * 4
+                return 0
+
+            def prepare_projection(state):
+                storage = selected_workspace(state_workspace_nbytes(state))
+                return PreparedCall(
+                    run=lambda: state.run(*raw_source, *raw_weight, enc_alpha,
+                        raw_output, storage.view(torch.float32), torch.bfloat16, None),
+                    owners=prime_owners(workspace, storage, encoded_nvfp4),
+                )
+
+            def benchmark_projection(state):
+                def make_inputs():
+                    trial_values = torch.empty((rows, columns // 2), dtype=torch.uint8, device=source.device)
+                    trial_scales = torch.empty((scale_bytes,), dtype=torch.uint8, device=source.device)
+                    trial_alpha = torch.ones((1,), dtype=torch.float32, device=source.device)
+                    trial_output = torch.empty_like(output)
+                    seed_values = torch.full_like(trial_values, 0x22)
+                    seed_scales = torch.full_like(trial_scales, 0x38)
+                    return (trial_values, trial_scales, trial_alpha), trial_output, (seed_values, seed_scales)
+
+                (trial_values, trial_scales, trial_alpha), trial_output, seeds = benchmark_resource(
+                    session, ("nvfp4_projection", name), make_inputs)
+                lhs = (trial_values.view(rows, columns // 2, 1),
+                       as_grouped_scale_view(trial_scales.view(1, -1), rows, columns))
+                out = trial_output.view(rows, weight.out_features, 1)
+                storage = selected_workspace(state_workspace_nbytes(state))
+                def produce():
+                    trial_values.copy_(seeds[0])
+                    trial_scales.copy_(seeds[1])
+
+                def run():
+                    state.run(*lhs, *raw_weight, trial_alpha,
+                              out, storage.view(torch.float32), torch.bfloat16, None)
+                    if bias is not None:
+                        trial_output.add_(bias)
+                    return trial_output
+
+                return PreparedCall(
+                    run=run,
+                    produce=produce, output=trial_output,
+                    owners=(trial_values, trial_scales, trial_alpha, trial_output, seeds,
+                            *prime_owners(workspace, storage)),
+                )
+
+            declare(session, (self.plan.request(name=name,
+                prepare_call=prepare_projection, benchmark_call=benchmark_projection),))
+            register_finalizer(session, lambda: setattr(self, "workspace", selected_workspace()), workspace=workspace)
+            return
         if mxfp8_min_amax is not None or encoded is not None:
             from b12x.quantization import mxfp8
 
@@ -438,6 +560,11 @@ class QuantizedProjection:
             if self.encoded is not None:
                 self.encoded_layout = tuple((tuple(base.shape), base.dtype) for base in self.encoded_bases)
                 self.encoded = self.encoded_bases = None
+            if getattr(self, "encoded_nvfp4", None) is not None:
+                self.encoded_nvfp4_layout = tuple(
+                    (tuple(tensor.shape), tensor.dtype) for tensor in self.encoded_nvfp4
+                )
+                self.encoded_nvfp4 = None
             register_finalizer(session, self._finalize_functional, workspace=self.preparation_arena)
         return self
 
@@ -446,7 +573,65 @@ class QuantizedProjection:
         self.workspace = None
         self.preparation_arena = None
 
-    def __call__(self, source: torch.Tensor, *, encoded_bases=None) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor | None = None, *, encoded_bases=None, encoded_nvfp4=None) -> torch.Tensor:
+        if getattr(self, "encoded_nvfp4", None) is not None or getattr(self, "encoded_nvfp4_layout", None) is not None:
+            from b12x._lib.intrinsics.reference import as_grouped_scale_view
+            from .rms_norm import NVFP4Encoded
+
+            if encoded_bases is not None:
+                raise ValueError("pre-quantized NVFP4 projection does not accept MXFP8 encoded_bases")
+            if encoded_nvfp4 is None and isinstance(source, NVFP4Encoded):
+                encoded_nvfp4, source = source, None
+            if source is not None:
+                raise ValueError("pre-quantized NVFP4 projection requires encoded_nvfp4, not a BF16 source")
+            if encoded_nvfp4 is None:
+                if self.encoded_nvfp4 is not None:
+                    encoded_nvfp4 = self.encoded_nvfp4
+                else:
+                    raise ValueError("functional pre-quantized NVFP4 projection requires encoded_nvfp4")
+            if not isinstance(encoded_nvfp4, NVFP4Encoded):
+                raise ValueError("encoded_nvfp4 must be an NVFP4Encoded tuple")
+            rows, columns, out_features = self.nvfp4_shape
+            values, scale_storage, alpha = encoded_nvfp4
+            expected_scale_bytes = (
+                self.encoded_nvfp4_layout[1][0][0] if self.encoded_nvfp4_layout is not None
+                else self.encoded_nvfp4.scale_storage.shape[0]
+            )
+            device = self.parts[0].device
+            if (values.shape != (rows, columns // 2) or values.dtype != torch.uint8
+                    or not values.is_contiguous() or values.device != device
+                    or scale_storage.shape != (expected_scale_bytes,) or scale_storage.dtype != torch.uint8
+                    or not scale_storage.is_contiguous() or scale_storage.device != device
+                    or alpha.shape != (1,) or alpha.dtype != torch.float32
+                    or not alpha.is_contiguous() or alpha.device != device):
+                raise ValueError("pre-quantized NVFP4 operands differ from the prepared geometry, dtype, or device")
+            output, workspace = self.output, self.workspace
+            if output is None:
+                if self.workspace_nbytes is None:
+                    raise RuntimeError("functional projection requires preparation before execution")
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+                workspace_f32 = torch.empty(self.workspace_nbytes // 4, dtype=torch.float32, device=device)
+            else:
+                workspace_f32 = workspace.view(torch.float32)
+            lhs_q_3d = values.view(rows, columns // 2, 1)
+            lhs_sf_mma = as_grouped_scale_view(scale_storage.view(1, -1), rows, columns)
+            rhs_q_3d = self.parts[0].view(out_features, columns // 2, 1)
+            rhs_sf_mma = self.parts[1]
+            out_3d = output.view(rows, out_features, 1)
+            blockscaled.mm(
+                (lhs_q_3d, lhs_sf_mma),
+                (rhs_q_3d, rhs_sf_mma),
+                out=out_3d,
+                alpha=alpha,
+                workspace=workspace_f32,
+                plan=self.plan,
+            )
+            if self.bias is not None:
+                output.add_(self.bias)
+            return output
+        if encoded_nvfp4 is not None:
+            raise ValueError("encoded_nvfp4 requires a prepared NVFP4 activation projection")
         output, workspace = self.output, self.workspace
         if output is None:
             if self.workspace_nbytes is None:

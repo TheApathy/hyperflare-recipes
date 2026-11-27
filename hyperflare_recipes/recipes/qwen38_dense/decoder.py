@@ -19,7 +19,13 @@ from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, Prepared
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
 from hyperflare_recipes.components.paged_batch import rotary_offset_region, rotary_positions
 from hyperflare_recipes.components.recurrent import DeltaMetadata, _commit_convolution
-from hyperflare_recipes.components.rms_norm import PreparedRMSNorm, PreparedRMSNormFP8
+from hyperflare_recipes.components.rms_norm import (
+    NVFP4Encoded,
+    PreparedRMSNorm,
+    PreparedRMSNormFP8,
+    PreparedRMSNormNVFP4,
+    nvfp4_scale_storage_size,
+)
 from hyperflare_recipes.components.head_norm_rope import qk_head_norm_rope_kv_write
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -107,11 +113,17 @@ class GroupedMLP(torch.nn.Module):
     """Concatenated gate/up projection with the canonical BF16 activation."""
 
     def __init__(self, canonical, source, gate_up_weight, down_weight, gate_up, intermediate, output,
-                 *, session, name, workspace):
+                 *, session, name, workspace, encoded_nvfp4=None):
         super().__init__()
         self.activation = canonical.act_fn
-        self.gate_up = prepare_projection(source, gate_up_weight, gate_up,
-            activation_mode="auto", session=session, workspace=workspace, name=name + ".gate_up").functional(session=session)
+        self.encoded_nvfp4 = encoded_nvfp4 is not None
+        if self.encoded_nvfp4:
+            self.gate_up = QuantizedProjection(source, gate_up_weight, gate_up,
+                activation_mode="quantized", session=session, workspace=workspace,
+                encoded_nvfp4=encoded_nvfp4, name=name + ".gate_up").functional(session=session)
+        else:
+            self.gate_up = prepare_projection(source, gate_up_weight, gate_up,
+                activation_mode="auto", session=session, workspace=workspace, name=name + ".gate_up").functional(session=session)
         self.down_source_is_gate_up = _uses_fused_swiglu(self.activation, down_weight, source.device)
         if self.down_source_is_gate_up:
             self.down = QuantizedProjection(gate_up, down_weight, output,
@@ -122,7 +134,7 @@ class GroupedMLP(torch.nn.Module):
                 activation_mode="auto", session=session, workspace=workspace, name=name + ".down").functional(session=session)
 
     def forward(self, source):
-        projected = self.gate_up(source)
+        projected = self.gate_up(encoded_nvfp4=source) if self.encoded_nvfp4 else self.gate_up(source)
         if self.down_source_is_gate_up:
             return self.down(projected)
         gate, up = projected.chunk(2, dim=-1)
@@ -149,6 +161,48 @@ class RMSNormFP8(torch.nn.Module):
 
     def forward(self, source, residual=None):
         return self.operation(source, residual)
+
+
+class RMSNormNVFP4(torch.nn.Module):
+    def __init__(self, canonical, source, nvfp4_output, scale_output, alpha_output,
+                 act_global_scale, weight_global_scale, *, global_scale_kind="multiplier",
+                 residual=None):
+        super().__init__()
+        self.operation = PreparedRMSNormNVFP4(
+            source, canonical.weight, nvfp4_output, scale_output, alpha_output,
+            act_global_scale, weight_global_scale, eps=canonical.eps,
+            zero_centered=True, residual=residual, global_scale_kind=global_scale_kind,
+        ).functional()
+
+    def forward(self, source, residual=None):
+        return self.operation(source, residual)
+
+
+def _post_attention_layernorm_nvfp4_spec(weights, index, source, session):
+    """Return the NVFP4 gate_up weight when post_attention_layernorm can fuse NVFP4 quantization.
+
+    Small decode/verify batches keep W4A16/W4A4 autotuning freedom unless the session explicitly
+    requests native quantized dense activations. Prefill shapes (rows >= 128) run W4A4 quantized
+    NVFP4 and fuse activation quantization into post_attention_layernorm.
+    """
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from hyperflare_recipes.components import sm103_projection
+
+    prefix = f"layers.{index}.mlp."
+    if prefix + "gate_up" not in weights.projections:
+        return None
+    gate_up_weight = weights.projections[prefix + "gate_up"]
+    if (not isinstance(gate_up_weight, NVFP4LinearWeight)
+            or gate_up_weight.activation_global_scale is None
+            or gate_up_weight.in_features != source.shape[1]
+            or gate_up_weight.padded_in_features != source.shape[1]
+            or source.shape[1] % 128 != 0
+            or gate_up_weight.out_features % 8 != 0
+            or sm103_projection.is_sm103(source.device)):
+        return None
+    if source.shape[0] < 128 and not getattr(session, "native_dense_activations", False):
+        return None
+    return gate_up_weight
 
 
 def _scales_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -541,6 +595,7 @@ class PreparedDecoder:
         mlp_input = _allocate_mlp_intermediate(weights, source)
         normalized = mlp_candidate(config.hidden)
         fp8_normalized = None
+        nvfp4_normalized = None
         taps = () if weights.draft is None else tuple(config.draft.target_layers)
         last_index = len(weights.tree.layers) - 1
         # A non-terminal chunk never samples or saves last_hidden. When the final layer
@@ -600,15 +655,37 @@ class PreparedDecoder:
                 continue
             attended = (scratch.gdn.output if original.block_type == "linear_attention"
                         else attention_buffers["output"])
-            layer.post_attention_layernorm = RMSNorm(original.post_attention_layernorm,
-                attended, normalized, session=session,
-                name=name + "." + prefix + "post_attention_layernorm",
-                residual=source)
+            nvfp4_gate_up = _post_attention_layernorm_nvfp4_spec(weights, index, source, session)
+            if nvfp4_gate_up is not None:
+                if nvfp4_normalized is None:
+                    nvfp4_normalized = NVFP4Encoded(
+                        torch.empty((source.shape[0], config.hidden // 2), dtype=torch.uint8, device=source.device),
+                        torch.empty((nvfp4_scale_storage_size(source.shape[0], config.hidden),),
+                                    dtype=torch.uint8, device=source.device),
+                        torch.empty((1,), dtype=torch.float32, device=source.device),
+                    )
+                layer.post_attention_layernorm = RMSNormNVFP4(
+                    original.post_attention_layernorm,
+                    attended,
+                    nvfp4_normalized.values,
+                    nvfp4_normalized.scale_storage,
+                    nvfp4_normalized.alpha,
+                    nvfp4_gate_up.activation_global_scale,
+                    nvfp4_gate_up.global_scale,
+                    global_scale_kind=nvfp4_gate_up.global_scale_kind,
+                    residual=source,
+                )
+            else:
+                layer.post_attention_layernorm = RMSNorm(original.post_attention_layernorm,
+                    attended, normalized, session=session,
+                    name=name + "." + prefix + "post_attention_layernorm",
+                    residual=source)
             if grouped[index]:
                 layer.mlp = GroupedMLP(original.mlp, source,
                     weights.projections[prefix + "mlp.gate_up"], weights.projections[prefix + "mlp.down_proj"],
                     mlp_buffers["gate_up"], mlp_input, mlp_buffers["down_proj"], session=session,
-                    name=name + "." + prefix + "mlp", workspace=workspace)
+                    name=name + "." + prefix + "mlp", workspace=workspace,
+                    encoded_nvfp4=nvfp4_normalized if nvfp4_gate_up is not None else None)
             else:
                 layer.mlp = module_copy(original.mlp)
                 for field in ("gate_proj", "up_proj", "down_proj"):

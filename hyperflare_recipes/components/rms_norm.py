@@ -6,6 +6,7 @@
 
 from dataclasses import dataclass, replace
 import math
+from typing import NamedTuple
 
 import torch
 import triton
@@ -21,6 +22,184 @@ from ignition.preparation.triton import launch_triton, warmup_triton
 from ignition.preparation.tuning import benchmark_resource, declare
 
 _RMS_NORM_FP8_CONFIG = triton.Config({}, num_warps=8)
+_RMS_NORM_NVFP4_CONFIG = triton.Config({}, num_warps=8, num_stages=1)
+
+
+class NVFP4Encoded(NamedTuple):
+    """Pre-quantized NVFP4 values, F8_128x4 swizzled block-16 scales, and GEMM alpha."""
+
+    values: torch.Tensor
+    scale_storage: torch.Tensor
+    alpha: torch.Tensor
+
+
+def nvfp4_scale_storage_size(rows: int, hidden_size: int) -> int:
+    """Return the flat uint8 byte count for F8_128x4 swizzled NVFP4 block-16 scales."""
+    if rows <= 0 or hidden_size <= 0 or hidden_size % 16 != 0:
+        raise ValueError("NVFP4 scale storage requires positive rows and hidden_size divisible by 16")
+    return triton.cdiv(rows, 128) * triton.cdiv(hidden_size // 16, 4) * 512
+
+
+def _prepare_nvfp4_scale(scale, device, name):
+    if isinstance(scale, torch.Tensor):
+        if (scale.dtype != torch.float32 or scale.numel() != 1 or scale.ndim > 1
+                or not scale.is_contiguous() or scale.device != device):
+            raise ValueError(f"{name} tensor must be a contiguous 1-element FP32 tensor on {device}")
+        return scale.reshape(1)
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError(f"{name} must be a positive finite float or 1-element FP32 tensor")
+    tensor = persistent_copy(torch.tensor([float(scale)], dtype=torch.float32, device=device))
+    record_numeric_tensor(tensor)
+    return tensor
+
+
+@triton.jit
+def _nvfp4_scale_offset(row, group, SCALE_K_TILES: tl.constexpr):
+    return (
+        (row // 128 * SCALE_K_TILES + group // 4) * 512
+        + row % 32 * 16
+        + row // 32 % 4 * 4
+        + group % 4
+    )
+
+
+@triton.jit
+def _pack_e2m1x2(lo, hi):
+    """Convert 4 FP32 pairs to 4 packed E2M1x2 bytes via Blackwell PTX with -0 canonicalized to +0."""
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b8 b0, b1, b2, b3;
+            .reg .b32 p, mag, nz;
+            cvt.rn.satfinite.e2m1x2.f32 b0, $5, $1;
+            cvt.rn.satfinite.e2m1x2.f32 b1, $6, $2;
+            cvt.rn.satfinite.e2m1x2.f32 b2, $7, $3;
+            cvt.rn.satfinite.e2m1x2.f32 b3, $8, $4;
+            mov.b32 p, {b0, b1, b2, b3};
+            and.b32 mag, p, 0x77777777;
+            add.u32 nz, mag, 0x77777777;
+            or.b32 nz, nz, 0x77777777;
+            and.b32 $0, p, nz;
+        }
+        """,
+        constraints="=r,f,f,f,f,f,f,f,f",
+        args=[lo, hi],
+        dtype=tl.uint8,
+        is_pure=True,
+        pack=4,
+    )
+
+
+@triton.autotune(configs=[_RMS_NORM_NVFP4_CONFIG], key=[])
+@triton.jit(do_not_specialize=["M"], do_not_specialize_on_alignment=["M"])
+def _rms_norm_nvfp4_kernel(
+    Source,
+    Residual,
+    Weight,
+    Nvfp4Out,
+    ScaleOut,
+    ActGlobalScale,
+    WeightGlobalScale,
+    AlphaOut,
+    source_stride,
+    residual_stride,
+    M,
+    HIDDEN_SIZE: tl.constexpr,
+    TILE_K: tl.constexpr,
+    EPS: tl.constexpr,
+    ZERO_CENTERED: tl.constexpr,
+    ADD_RESIDUAL: tl.constexpr,
+    RECIPROCAL: tl.constexpr,
+    PAD_SCALE_ROWS: tl.constexpr,
+    USE_PTX_FP4: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    GROUPS: tl.constexpr = HIDDEN_SIZE // 16
+    SCALE_K_TILES: tl.constexpr = (GROUPS + 3) // 4
+    TILE_GROUPS: tl.constexpr = TILE_K // 16
+    TILE_PAIRS: tl.constexpr = TILE_K // 2
+    HALF_HIDDEN: tl.constexpr = HIDDEN_SIZE // 2
+
+    acc = tl.zeros((TILE_K,), dtype=tl.float32)
+    for k_start in range(0, HIDDEN_SIZE, TILE_K):
+        cols = k_start + tl.arange(0, TILE_K).to(tl.int64)
+        mask = cols < HIDDEN_SIZE
+        source_offsets = row * source_stride + cols
+        values = tl.load(Source + source_offsets, mask=mask, other=0.0).to(tl.float32)
+        if ADD_RESIDUAL:
+            residual_offsets = row * residual_stride + cols
+            values = values + tl.load(Residual + residual_offsets, mask=mask, other=0.0).to(tl.float32)
+            summed = values.to(Source.dtype.element_ty)
+            tl.store(Source + source_offsets, summed, mask=mask)
+            values = summed.to(tl.float32)
+        acc += values * values
+
+    variance = tl.div_rn(tl.sum(acc, axis=0), float(HIDDEN_SIZE))
+    inv_rms = tl.rsqrt(variance + EPS)
+    g = tl.load(ActGlobalScale)
+    inv_g = tl.div_rn(1.0, g)
+
+    if row == 0:
+        weight_scale = tl.load(WeightGlobalScale)
+        if RECIPROCAL:
+            weight_scale = tl.div_rn(1.0, weight_scale)
+        tl.store(AlphaOut, tl.div_rn(weight_scale, g))
+
+    for k_start in range(0, HIDDEN_SIZE, TILE_K):
+        cols = k_start + tl.arange(0, TILE_K).to(tl.int64)
+        mask = cols < HIDDEN_SIZE
+        values = tl.load(Source + row * source_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        weight = tl.load(Weight + cols, mask=mask, other=0.0).to(tl.float32)
+        if ZERO_CENTERED:
+            weight = weight + 1.0
+        norm_bf16 = (values * inv_rms * weight).to(tl.bfloat16)
+        x = tl.reshape(norm_bf16.to(tl.float32), (TILE_GROUPS, 16))
+        amax = tl.max(tl.abs(x), axis=1)
+        sf = (amax * (1.0 / 6.0) * g).to(tl.float8e4nv)
+        scale = sf.to(tl.float32)
+        effective_scale = scale * inv_g
+        sf_byte = sf.to(tl.uint8, bitcast=True)
+        inverse = tl.div_rn(1.0, effective_scale)
+        inverse = tl.where(effective_scale == 0, 0.0, inverse)
+        scaled = x * inverse[:, None]
+        lo, hi = tl.split(tl.reshape(scaled, (TILE_GROUPS, 8, 2)))
+        if USE_PTX_FP4:
+            packed = _pack_e2m1x2(lo, hi)
+        else:
+            z_lo = tl.minimum(tl.abs(lo), 6.0)
+            c_lo = ((z_lo > 0.25).to(tl.uint8) + (z_lo >= 0.75).to(tl.uint8)
+                    + (z_lo > 1.25).to(tl.uint8) + (z_lo >= 1.75).to(tl.uint8)
+                    + (z_lo > 2.5).to(tl.uint8) + (z_lo >= 3.5).to(tl.uint8)
+                    + (z_lo > 5.0).to(tl.uint8))
+            c_lo |= tl.where((lo < 0.0) & (c_lo != 0), 8, 0).to(tl.uint8)
+            z_hi = tl.minimum(tl.abs(hi), 6.0)
+            c_hi = ((z_hi > 0.25).to(tl.uint8) + (z_hi >= 0.75).to(tl.uint8)
+                    + (z_hi > 1.25).to(tl.uint8) + (z_hi >= 1.75).to(tl.uint8)
+                    + (z_hi > 2.5).to(tl.uint8) + (z_hi >= 3.5).to(tl.uint8)
+                    + (z_hi > 5.0).to(tl.uint8))
+            c_hi |= tl.where((hi < 0.0) & (c_hi != 0), 8, 0).to(tl.uint8)
+            packed = c_lo | (c_hi << 4)
+        packed_flat = tl.reshape(packed, (TILE_PAIRS,))
+        byte_cols = (k_start // 2) + tl.arange(0, TILE_PAIRS).to(tl.int64)
+        tl.store(Nvfp4Out + row * HALF_HIDDEN + byte_cols, packed_flat, mask=byte_cols < HALF_HIDDEN)
+
+        groups = (k_start // 16) + tl.arange(0, TILE_GROUPS).to(tl.int64)
+        sf_byte = tl.where(groups < GROUPS, sf_byte, 0)
+        group_mask = groups < (SCALE_K_TILES * 4)
+        tl.store(ScaleOut + _nvfp4_scale_offset(row, groups, SCALE_K_TILES), sf_byte, mask=group_mask)
+
+    if PAD_SCALE_ROWS and row == 0:
+        pad_end = ((M + 127) // 128) * 128
+        pad_val = tl.full((TILE_GROUPS,), 0, tl.uint8)
+        for k_start in range(0, HIDDEN_SIZE, TILE_K):
+            groups = (k_start // 16) + tl.arange(0, TILE_GROUPS).to(tl.int64)
+            group_mask = groups < (SCALE_K_TILES * 4)
+            for pad_row in range(M, pad_end):
+                tl.store(
+                    ScaleOut + _nvfp4_scale_offset(pad_row.to(tl.int64), groups, SCALE_K_TILES),
+                    pad_val,
+                    mask=group_mask,
+                )
 
 
 def _byte_interval(tensor):
@@ -372,7 +551,7 @@ class PreparedRMSNormFP8:
         bf16_arg = fp8_output if bf16_output is None else bf16_output
         self.args = (source, residual_arg, weight, bf16_arg, fp8_output, fp8_scale,
                      source.stride(0), residual_arg.stride(0))
-        self.grid = (rows,)
+        self.grid = (rows, 1, 1)
         self.options = {
             "HIDDEN_SIZE": hidden_size,
             "BLOCK_H": block_h,
@@ -432,3 +611,161 @@ class PreparedRMSNormFP8:
                         source.stride(0), residual_arg.stride(0))
         launch_triton(_rms_norm_fp8_kernel, self.compiled, args, self.grid, **self.options)
         return (bf16_output, fp8_output) if self.write_bf16 else fp8_output
+
+
+class PreparedRMSNormNVFP4:
+    """Fused residual RMSNorm writing block-16 NVFP4 values, swizzled MMA scales, and GEMM alpha.
+
+    When ``residual`` is supplied, ``source`` is updated in place to ``source + residual``
+    (rounded to ``source.dtype``) before RMS statistics are computed, matching
+    ``PreparedRMSNorm``. Normalized outputs are rounded to BF16 before NVFP4 block-16
+    quantization so results match unfused ``PreparedRMSNorm`` followed by b12x activation
+    packing.
+    """
+
+    def __init__(self, source, weight, nvfp4_output, scale_output, alpha_output,
+                 act_global_scale, weight_global_scale, *, eps,
+                 zero_centered=False, residual=None, global_scale_kind="multiplier",
+                 use_ptx_fp4=None):
+        if type(eps) not in (int, float) or not math.isfinite(eps) or eps < 0:
+            raise ValueError("RMSNormNVFP4 requires a nonnegative finite eps")
+        if global_scale_kind not in ("multiplier", "reciprocal"):
+            raise ValueError("RMSNormNVFP4 global_scale_kind must be 'multiplier' or 'reciprocal'")
+        if (source.ndim != 2 or source.shape[0] <= 0 or source.shape[1] <= 0
+                or source.shape[1] % 16 != 0
+                or source.dtype not in (torch.bfloat16, torch.float32)
+                or source.stride(1) != 1 or source.stride(0) < source.shape[1]
+                or weight.shape != (source.shape[1],)
+                or weight.dtype not in (torch.bfloat16, torch.float32)
+                or not weight.is_contiguous() or weight.device != source.device):
+            raise ValueError("RMSNormNVFP4 requires 2D BF16/FP32 input with hidden_size divisible by 16 "
+                             "and contiguous affine weights")
+        rows, hidden_size = source.shape
+        expected_scale_bytes = nvfp4_scale_storage_size(rows, hidden_size)
+        if (nvfp4_output.shape != (rows, hidden_size // 2) or nvfp4_output.dtype != torch.uint8
+                or not nvfp4_output.is_contiguous() or nvfp4_output.device != source.device):
+            raise ValueError("RMSNormNVFP4 nvfp4_output must be contiguous uint8 [rows, hidden_size // 2] "
+                             "on the source device")
+        if (scale_output.shape != (expected_scale_bytes,) or scale_output.dtype != torch.uint8
+                or not scale_output.is_contiguous() or scale_output.device != source.device):
+            raise ValueError(f"RMSNormNVFP4 scale_output must be contiguous uint8 ({expected_scale_bytes},) "
+                             "on the source device")
+        if (alpha_output.shape != (1,) or alpha_output.dtype != torch.float32
+                or not alpha_output.is_contiguous() or alpha_output.device != source.device):
+            raise ValueError("RMSNormNVFP4 alpha_output must be contiguous FP32 (1,) on the source device")
+        if residual is not None and (
+                residual.shape != source.shape or residual.dtype not in (torch.bfloat16, torch.float32)
+                or residual.stride(1) != 1 or residual.stride(0) < hidden_size
+                or residual.device != source.device):
+            raise ValueError("RMSNormNVFP4 residual must match the input matrix geometry and device")
+        act_scale = _prepare_nvfp4_scale(act_global_scale, source.device, "act_global_scale")
+        weight_scale = _prepare_nvfp4_scale(weight_global_scale, source.device, "weight_global_scale")
+        inputs = ((source, weight, act_scale, weight_scale) if residual is None
+                  else (source, residual, weight, act_scale, weight_scale))
+        outputs = (nvfp4_output, scale_output, alpha_output)
+        for index, out_tensor in enumerate(outputs):
+            out_start, out_end = _byte_interval(out_tensor)
+            for other in (*inputs, *outputs[index + 1:]):
+                other_start, other_end = _byte_interval(other)
+                if out_start < other_end and other_start < out_end:
+                    raise ValueError("RMSNormNVFP4 outputs must not overlap inputs or each other")
+        tile_k = min(1024, max(64, triton.next_power_of_2(hidden_size)))
+        if use_ptx_fp4 is None:
+            use_ptx_fp4 = (source.device.type == "cuda"
+                           and torch.cuda.get_device_capability(source.device)[0] >= 10)
+        self.weight = weight
+        self.act_scale = act_scale
+        self.weight_scale = weight_scale
+        self.eps = float(eps)
+        self.zero_centered = bool(zero_centered)
+        self.add_residual = residual is not None
+        self.reciprocal = global_scale_kind == "reciprocal"
+        self.pad_scale_rows = rows % 128 != 0
+        self.use_ptx_fp4 = bool(use_ptx_fp4)
+        self.input_shape = (rows, hidden_size)
+        self.scale_bytes = expected_scale_bytes
+        self.input_dtype = source.dtype
+        self.residual_dtype = None if residual is None else residual.dtype
+        self.device = source.device
+        self.nvfp4_output = nvfp4_output
+        self.scale_output = scale_output
+        self.alpha_output = alpha_output
+        # Pass a non-None placeholder for Residual when ADD_RESIDUAL is False so
+        # AOTInductor never receives a None pointer argument.
+        residual_arg = source if residual is None else residual
+        self.args = (source, residual_arg, weight, nvfp4_output, scale_output,
+                     act_scale, weight_scale, alpha_output,
+                     source.stride(0), residual_arg.stride(0), rows)
+        self.grid = (rows, 1, 1)
+        self.options = {
+            "HIDDEN_SIZE": hidden_size,
+            "TILE_K": tile_k,
+            "EPS": self.eps,
+            "ZERO_CENTERED": self.zero_centered,
+            "ADD_RESIDUAL": self.add_residual,
+            "RECIPROCAL": self.reciprocal,
+            "PAD_SCALE_ROWS": self.pad_scale_rows,
+            "USE_PTX_FP4": self.use_ptx_fp4,
+        }
+        self.compiled = warmup_triton(
+            _rms_norm_nvfp4_kernel.fn,
+            self.args,
+            self.grid,
+            num_warps=_RMS_NORM_NVFP4_CONFIG.num_warps,
+            num_stages=_RMS_NORM_NVFP4_CONFIG.num_stages,
+            **self.options,
+        )
+        metadata = getattr(self.compiled, "metadata", None)
+        if getattr(metadata, "global_scratch_size", 0) or getattr(metadata, "profile_scratch_size", 0):
+            raise RuntimeError("RMSNormNVFP4 requires zero implicit Triton launch scratch")
+
+    def functional(self):
+        """Release preparation buffers and allocate NVFP4 outputs inside the traced forward."""
+        self.args = None
+        self.nvfp4_output = None
+        self.scale_output = None
+        self.alpha_output = None
+        return self
+
+    def _validate_runtime(self, source, residual):
+        if (source.ndim != 2 or tuple(source.shape) != self.input_shape
+                or source.dtype != self.input_dtype or source.device != self.device
+                or source.stride(1) != 1 or source.stride(0) < self.input_shape[1]):
+            raise ValueError("RMSNormNVFP4 source differs from the prepared geometry or dtype")
+        if self.add_residual:
+            if residual is None:
+                raise ValueError("RMSNormNVFP4 prepared with residual requires a residual operand")
+            if (residual.ndim != 2 or tuple(residual.shape) != self.input_shape
+                    or residual.dtype != self.residual_dtype or residual.device != self.device
+                    or residual.stride(1) != 1 or residual.stride(0) < self.input_shape[1]):
+                raise ValueError("RMSNormNVFP4 residual differs from the prepared geometry or dtype")
+        elif residual is not None:
+            raise ValueError("RMSNormNVFP4 prepared without residual does not accept a residual operand")
+
+    def __call__(self, source=None, residual=None):
+        args = self.args
+        rows, hidden_size = self.input_shape
+        if args is None:
+            if source is None:
+                raise ValueError("functional RMSNormNVFP4 requires a source operand")
+            self._validate_runtime(source, residual)
+            nvfp4_output = torch.empty((rows, hidden_size // 2), dtype=torch.uint8, device=source.device)
+            scale_output = torch.empty((self.scale_bytes,), dtype=torch.uint8, device=source.device)
+            alpha_output = torch.empty((1,), dtype=torch.float32, device=source.device)
+            residual_arg = residual if self.add_residual else source
+            args = (source, residual_arg, self.weight, nvfp4_output, scale_output,
+                    self.act_scale, self.weight_scale, alpha_output,
+                    source.stride(0), residual_arg.stride(0), rows)
+        else:
+            nvfp4_output, scale_output, alpha_output = self.nvfp4_output, self.scale_output, self.alpha_output
+            if source is None:
+                if residual is not None:
+                    raise ValueError("RMSNormNVFP4 residual override requires a source operand")
+            else:
+                self._validate_runtime(source, residual)
+                residual_arg = residual if self.add_residual else source
+                args = (source, residual_arg, self.weight, nvfp4_output, scale_output,
+                        self.act_scale, self.weight_scale, alpha_output,
+                        source.stride(0), residual_arg.stride(0), rows)
+        launch_triton(_rms_norm_nvfp4_kernel, self.compiled, args, self.grid, **self.options)
+        return NVFP4Encoded(nvfp4_output, scale_output, alpha_output)
