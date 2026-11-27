@@ -4,7 +4,7 @@
 
 """Gemma 4 text preparation across dense, MoE, and Assistant MTP checkpoints."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ignition.declaration import (
@@ -15,6 +15,7 @@ from ignition.declaration import (
     SamplingDefaults,
 )
 from ignition.parameters import (
+    ParameterContext,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
@@ -29,6 +30,23 @@ class Gemma4Parameters(RecipeParameters):
     """Preparation parameters for Gemma 4 checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        repo = Path(context.checkpoint.repository)
+        if not (repo.is_dir() and (repo / "config.json").is_file()):
+            return costs
+        from hyperflare_recipes.components.parallel import TensorParallelShard
+        from .config import ModelConfig
+        from .pool import continuation_layout, page_bytes
+
+        config = ModelConfig.load(repo)
+        shard = TensorParallelShard(0, context.world_size)
+        return replace(
+            costs,
+            state_row_bytes=continuation_layout(config, shard).row_bytes,
+            page_bytes=page_bytes(config, shard),
+        )
 
 
 _GRAPH_BYTES = 4 << 30

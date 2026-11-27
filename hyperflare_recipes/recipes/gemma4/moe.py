@@ -26,17 +26,17 @@ from hyperflare_recipes.components.bf16_experts import (
     _moe_bf16_stage1_kernel, _moe_bf16_stage2_kernel, _gelu_tanh,
 )
 
-@triton.jit
-def _dequant_e2m1(nibble):
-    mag = nibble & 7
-    sign = tl.where(nibble >= 8, -1.0, 1.0)
-    mag_f = mag.to(tl.float32)
-    val = tl.where(
-        mag <= 4,
-        0.5 * mag_f,
-        tl.where(mag == 5, 3.0, tl.where(mag == 6, 4.0, 6.0)),
-    )
-    return val * sign
+
+def _nvfp4_tile_config(tokens: int) -> tuple[int, int, int, int, int, int]:
+    """Select (tile_m, tile_n_stage1, tile_n_stage2, tile_k, num_warps, num_stages) for NVFP4 MoE.
+
+    Small decode batches keep tile_m=16 and 4 warps to preserve SM occupancy across active experts.
+    Larger prefill batches widen tile_m=64 (and stage-2 tile_n=128) with 8 warps so each expert's
+    weights stream once per 64 routed rows with zero register spills on SM120/SM121.
+    """
+    if tokens > 64:
+        return 64, 64, 128, 128, 8, 3
+    return 16, 64, 64, 128, 4, 3
 
 
 @triton.jit
@@ -70,6 +70,7 @@ def _moe_nvfp4_stage1_kernel(
     gate_acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
     up_acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
     HALF_K: tl.constexpr = TILE_K // 2
+    SCALE_K: tl.constexpr = TILE_K // 16
     PACKED_H: tl.constexpr = HIDDEN // 2
     SCALE_H: tl.constexpr = HIDDEN // 16
 
@@ -77,61 +78,52 @@ def _moe_nvfp4_stage1_kernel(
     s_base = gate_up_scale + expert * (2 * INTER) * SCALE_H
     g_gate = tl.load(gate_up_scale_2 + expert * 2).to(tl.float32)
     g_up = tl.load(gate_up_scale_2 + expert * 2 + 1).to(tl.float32)
-    j_offs = tl.arange(0, HALF_K)
+    k_local = tl.arange(0, TILE_K)
+    kb_local = tl.arange(0, HALF_K)
+    ks_local = tl.arange(0, SCALE_K)
 
     for k_start in range(0, HIDDEN, TILE_K):
-        k_even = k_start + 2 * j_offs
-        k_odd = k_even + 1
-        x_even = tl.load(
-            source + tokens[:, None] * HIDDEN + k_even[None, :],
-            mask=m_mask[:, None] & (k_even[None, :] < HIDDEN),
+        k_offs = k_start + k_local
+        x = tl.load(
+            source + tokens[:, None] * HIDDEN + k_offs[None, :],
+            mask=m_mask[:, None] & (k_offs[None, :] < HIDDEN),
             other=0.0,
         )
-        x_odd = tl.load(
-            source + tokens[:, None] * HIDDEN + k_odd[None, :],
-            mask=m_mask[:, None] & (k_odd[None, :] < HIDDEN),
+        byte_offs = (k_start // 2) + kb_local
+        scale_offs = (k_start // 16) + ks_local
+        w_mask = n_mask[:, None] & (byte_offs[None, :] < PACKED_H)
+        s_mask = n_mask[:, None] & (scale_offs[None, :] < SCALE_H)
+
+        w_gate = tl.load(
+            w_base + n_offs[:, None] * PACKED_H + byte_offs[None, :],
+            mask=w_mask,
+            other=0,
+            eviction_policy="evict_first",
+        )
+        s_gate = tl.load(
+            s_base + n_offs[:, None] * SCALE_H + scale_offs[None, :],
+            mask=s_mask,
             other=0.0,
+            eviction_policy="evict_first",
         )
-        byte_offs = (k_start // 2) + j_offs
-        scale_offs = (k_start // 16) + (j_offs // 8)
-        byte_mask = (byte_offs[:, None] < PACKED_H) & n_mask[None, :]
+        gate_acc = tl.dot_scaled(x, None, "bf16", tl.trans(w_gate), s_gate, "e2m1", gate_acc)
 
-        packed_gate = tl.load(
-            w_base + n_offs[None, :] * PACKED_H + byte_offs[:, None],
-            mask=byte_mask,
+        w_up = tl.load(
+            w_base + (INTER + n_offs)[:, None] * PACKED_H + byte_offs[None, :],
+            mask=w_mask,
             other=0,
+            eviction_policy="evict_first",
         )
-        scale_gate = (
-            tl.load(
-                s_base + n_offs[None, :] * SCALE_H + scale_offs[:, None],
-                mask=byte_mask,
-                other=0.0,
-            ).to(tl.float32)
-            * g_gate
+        s_up = tl.load(
+            s_base + (INTER + n_offs)[:, None] * SCALE_H + scale_offs[None, :],
+            mask=s_mask,
+            other=0.0,
+            eviction_policy="evict_first",
         )
-        w_gate_even = (_dequant_e2m1(packed_gate & 0x0F) * scale_gate).to(tl.bfloat16)
-        w_gate_odd = (_dequant_e2m1(packed_gate >> 4) * scale_gate).to(tl.bfloat16)
-        gate_acc += tl.dot(x_even, w_gate_even) + tl.dot(x_odd, w_gate_odd)
+        up_acc = tl.dot_scaled(x, None, "bf16", tl.trans(w_up), s_up, "e2m1", up_acc)
 
-        packed_up = tl.load(
-            w_base + (INTER + n_offs)[None, :] * PACKED_H + byte_offs[:, None],
-            mask=byte_mask,
-            other=0,
-        )
-        scale_up = (
-            tl.load(
-                s_base + (INTER + n_offs)[None, :] * SCALE_H + scale_offs[:, None],
-                mask=byte_mask,
-                other=0.0,
-            ).to(tl.float32)
-            * g_up
-        )
-        w_up_even = (_dequant_e2m1(packed_up & 0x0F) * scale_up).to(tl.bfloat16)
-        w_up_odd = (_dequant_e2m1(packed_up >> 4) * scale_up).to(tl.bfloat16)
-        up_acc += tl.dot(x_even, w_up_even) + tl.dot(x_odd, w_up_odd)
-
-    gate_val = _gelu_tanh(gate_acc.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    up_val = up_acc.to(tl.bfloat16).to(tl.float32)
+    gate_val = _gelu_tanh((gate_acc * g_gate).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    up_val = (up_acc * g_up).to(tl.bfloat16).to(tl.float32)
     out = (gate_val * up_val).to(tl.bfloat16)
     safe_pairs = tl.where(m_mask, pairs, 0)
     tl.store(
@@ -171,50 +163,45 @@ def _moe_nvfp4_stage2_kernel(
 
     acc = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
     HALF_K: tl.constexpr = TILE_K // 2
+    SCALE_K: tl.constexpr = TILE_K // 16
     PACKED_I: tl.constexpr = INTER // 2
     SCALE_I: tl.constexpr = INTER // 16
 
     w_base = down_weight + expert * HIDDEN * PACKED_I
     s_base = down_scale + expert * HIDDEN * SCALE_I
     g_down = tl.load(down_scale_2 + expert).to(tl.float32)
-    j_offs = tl.arange(0, HALF_K)
+    k_local = tl.arange(0, TILE_K)
+    kb_local = tl.arange(0, HALF_K)
+    ks_local = tl.arange(0, SCALE_K)
 
     for k_start in range(0, INTER, TILE_K):
-        k_even = k_start + 2 * j_offs
-        k_odd = k_even + 1
-        x_even = tl.load(
-            intermediate + safe_pairs[:, None] * INTER + k_even[None, :],
-            mask=m_mask[:, None] & (k_even[None, :] < INTER),
+        k_offs = k_start + k_local
+        x = tl.load(
+            intermediate + safe_pairs[:, None] * INTER + k_offs[None, :],
+            mask=m_mask[:, None] & (k_offs[None, :] < INTER),
             other=0.0,
         )
-        x_odd = tl.load(
-            intermediate + safe_pairs[:, None] * INTER + k_odd[None, :],
-            mask=m_mask[:, None] & (k_odd[None, :] < INTER),
-            other=0.0,
-        )
-        byte_offs = (k_start // 2) + j_offs
-        scale_offs = (k_start // 16) + (j_offs // 8)
-        byte_mask = (byte_offs[:, None] < PACKED_I) & n_mask[None, :]
+        byte_offs = (k_start // 2) + kb_local
+        scale_offs = (k_start // 16) + ks_local
+        w_mask = n_mask[:, None] & (byte_offs[None, :] < PACKED_I)
+        s_mask = n_mask[:, None] & (scale_offs[None, :] < SCALE_I)
 
-        packed_down = tl.load(
-            w_base + n_offs[None, :] * PACKED_I + byte_offs[:, None],
-            mask=byte_mask,
+        w_down = tl.load(
+            w_base + n_offs[:, None] * PACKED_I + byte_offs[None, :],
+            mask=w_mask,
             other=0,
+            eviction_policy="evict_first",
         )
-        scale_down = (
-            tl.load(
-                s_base + n_offs[None, :] * SCALE_I + scale_offs[:, None],
-                mask=byte_mask,
-                other=0.0,
-            ).to(tl.float32)
-            * g_down
+        s_down = tl.load(
+            s_base + n_offs[:, None] * SCALE_I + scale_offs[None, :],
+            mask=s_mask,
+            other=0.0,
+            eviction_policy="evict_first",
         )
-        w_down_even = (_dequant_e2m1(packed_down & 0x0F) * scale_down).to(tl.bfloat16)
-        w_down_odd = (_dequant_e2m1(packed_down >> 4) * scale_down).to(tl.bfloat16)
-        acc += tl.dot(x_even, w_down_even) + tl.dot(x_odd, w_down_odd)
+        acc = tl.dot_scaled(x, None, "bf16", tl.trans(w_down), s_down, "e2m1", acc)
 
     weights = tl.load(top_k_weights + safe_pairs, mask=m_mask, other=0.0).to(tl.float32)
-    out = (acc.to(tl.bfloat16).to(tl.float32) * weights[:, None]).to(tl.bfloat16)
+    out = ((acc * g_down).to(tl.bfloat16).to(tl.float32) * weights[:, None]).to(tl.bfloat16)
     tl.store(
         routed_out + safe_pairs[:, None] * HIDDEN + n_offs[None, :],
         out,
@@ -324,9 +311,17 @@ class PreparedMoE:
         self.per_expert_scale = weights["per_expert_scale"]
         self.num_valid_tokens = num_valid_tokens
         tokens = source.shape[0]
+        experts = weights["experts"]
+        is_bf16 = isinstance(experts, BF16ExpertsWeight)
+        if is_bf16:
+            tile_m, tile_n_s1, tile_n_s2, tile_k, stage_warps, stage_stages = (
+                BLOCK_M, BLOCK_N, BLOCK_N, BLOCK_K, 4, None,
+            )
+        else:
+            tile_m, tile_n_s1, tile_n_s2, tile_k, stage_warps, stage_stages = _nvfp4_tile_config(tokens)
         total_pairs = tokens * self.top_k
-        max_tiles = min(total_pairs, triton.cdiv(total_pairs, BLOCK_M) + self.num_experts)
-        max_padded_rows = max_tiles * BLOCK_M
+        max_tiles = min(total_pairs, triton.cdiv(total_pairs, tile_m) + self.num_experts)
+        max_padded_rows = max_tiles * tile_m
 
         def zeros(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "moe." + role, shape, dtype, source.device)
@@ -399,7 +394,7 @@ class PreparedMoE:
                 self.expert_tile_starts,
                 self.expert_tile_counts,
                 self.num_experts,
-                BLOCK_M,
+                tile_m,
             ),
             (1, 1, 1),
             num_warps=4,
@@ -415,15 +410,14 @@ class PreparedMoE:
                 self.tile_expert_ids,
                 self.top_k,
                 total_pairs,
-                BLOCK_M,
+                tile_m,
                 256,
             ),
             (triton.cdiv(total_pairs, 256), 1, 1),
             num_warps=4,
         )
 
-        experts = weights["experts"]
-        if isinstance(experts, BF16ExpertsWeight):
+        if is_bf16:
             self.stage1 = prepare_triton(
                 _moe_bf16_stage1_kernel,
                 (
@@ -435,12 +429,12 @@ class PreparedMoE:
                     self.top_k,
                     self.hidden,
                     self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
+                    tile_m,
+                    tile_n_s1,
+                    tile_k,
                 ),
-                (max_tiles, triton.cdiv(self.inter, BLOCK_N), 1),
-                num_warps=4,
+                (max_tiles, triton.cdiv(self.inter, tile_n_s1), 1),
+                num_warps=stage_warps,
             )
             self.stage2 = prepare_triton(
                 _moe_bf16_stage2_kernel,
@@ -453,14 +447,15 @@ class PreparedMoE:
                     self.routed_out,
                     self.hidden,
                     self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
+                    tile_m,
+                    tile_n_s2,
+                    tile_k,
                 ),
-                (max_tiles, triton.cdiv(self.hidden, BLOCK_N), 1),
-                num_warps=4,
+                (max_tiles, triton.cdiv(self.hidden, tile_n_s2), 1),
+                num_warps=stage_warps,
             )
         else:
+            stage_opts = {"num_warps": stage_warps, "num_stages": stage_stages}
             self.stage1 = prepare_triton(
                 _moe_nvfp4_stage1_kernel,
                 (
@@ -474,12 +469,12 @@ class PreparedMoE:
                     self.top_k,
                     self.hidden,
                     self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
+                    tile_m,
+                    tile_n_s1,
+                    tile_k,
                 ),
-                (max_tiles, triton.cdiv(self.inter, BLOCK_N), 1),
-                num_warps=4,
+                (max_tiles, triton.cdiv(self.inter, tile_n_s1), 1),
+                **stage_opts,
             )
             self.stage2 = prepare_triton(
                 _moe_nvfp4_stage2_kernel,
@@ -494,12 +489,12 @@ class PreparedMoE:
                     self.routed_out,
                     self.hidden,
                     self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
+                    tile_m,
+                    tile_n_s2,
+                    tile_k,
                 ),
-                (max_tiles, triton.cdiv(self.hidden, BLOCK_N), 1),
-                num_warps=4,
+                (max_tiles, triton.cdiv(self.hidden, tile_n_s2), 1),
+                **stage_opts,
             )
 
     def functional(self, *, session):

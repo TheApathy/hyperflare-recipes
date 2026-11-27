@@ -463,37 +463,49 @@ class Gemma4WeightLoader(DirectWeightLoader):
         experts, inter, hidden = c.num_experts, c.moe_intermediate_size, c.hidden
         r0, r1 = c.moe_intermediate_range(self.shard)
         local_inter = r1 - r0
-        fused_key = f"{prefix}.experts.gate_up_proj"
-        if fused_key in self.manifest.tensors:
-            source = self._sources[fused_key]
-            down_source = self._sources[f"{prefix}.experts.down_proj"]
-            gate = source[:, r0:r1]
-            up = source[:, inter + r0:inter + r1]
-            down = down_source[:, :, r0:r1]
-            if (
-                gate.dtype != torch.bfloat16
-                or up.dtype != torch.bfloat16
-                or down.dtype != torch.bfloat16
-                or gate.shape != (experts, local_inter, hidden)
-                or up.shape != (experts, local_inter, hidden)
-                or down.shape != (experts, hidden, local_inter)
-            ):
-                raise ValueError(f"{prefix}.experts: BF16 expert tensor geometry differs from configuration")
-            gate_up = persistent_empty((experts, 2 * local_inter, hidden),
-                                       dtype=torch.bfloat16, device=self.device)
-            down_proj = persistent_empty(down.shape, dtype=down.dtype, device=self.device)
-            self._copy(gate_up[:, :local_inter], gate)
-            self._copy(gate_up[:, local_inter:], up)
-            self._copy(down_proj, down)
-            self._session.flush()
-            record_numeric_tensor(gate_up)
-            record_numeric_tensor(down_proj)
-            return BF16ExpertsWeight(gate_up_proj=gate_up, down_proj=down_proj)
+        for experts_prefix in (f"{prefix}.experts", f"{prefix}.moe.experts"):
+            fused_key = f"{experts_prefix}.gate_up_proj"
+            if fused_key in self.manifest.tensors:
+                source = self._sources[fused_key]
+                down_source = self._sources[f"{experts_prefix}.down_proj"]
+                gate = source[:, r0:r1]
+                up = source[:, inter + r0:inter + r1]
+                down = down_source[:, :, r0:r1]
+                if (
+                    gate.dtype != torch.bfloat16
+                    or up.dtype != torch.bfloat16
+                    or down.dtype != torch.bfloat16
+                    or gate.shape != (experts, local_inter, hidden)
+                    or up.shape != (experts, local_inter, hidden)
+                    or down.shape != (experts, hidden, local_inter)
+                ):
+                    raise ValueError(f"{experts_prefix}: BF16 expert tensor geometry differs from configuration")
+                gate_up = persistent_empty((experts, 2 * local_inter, hidden),
+                                           dtype=torch.bfloat16, device=self.device)
+                down_proj = persistent_empty(down.shape, dtype=down.dtype, device=self.device)
+                self._copy(gate_up[:, :local_inter], gate)
+                self._copy(gate_up[:, local_inter:], up)
+                self._copy(down_proj, down)
+                self._session.flush()
+                record_numeric_tensor(gate_up)
+                record_numeric_tensor(down_proj)
+                return BF16ExpertsWeight(gate_up_proj=gate_up, down_proj=down_proj)
 
         first_base = f"{prefix}.experts.0.gate_proj"
-        compressed = self.config.quantization.get(first_base, {}).get("quant_algo") == "COMPRESSED_NVFP4"
+        alt_first_base = f"{prefix}.moe.experts.0.gate_proj"
+        compressed = (
+            self.config.quantization.get(first_base, {}).get("quant_algo") == "COMPRESSED_NVFP4"
+            or self.config.quantization.get(alt_first_base, {}).get("quant_algo") == "COMPRESSED_NVFP4"
+            or f"{first_base}.weight_packed" in self.manifest.tensors
+            or f"{alt_first_base}.weight_packed" in self.manifest.tensors
+        )
         w_suffix = "weight_packed" if compressed else "weight"
         g_suffix = "weight_global_scale" if compressed else "weight_scale_2"
+        experts_prefix = (
+            f"{prefix}.moe.experts"
+            if f"{alt_first_base}.{w_suffix}" in self.manifest.tensors
+            else f"{prefix}.experts"
+        )
 
         gate_up_weight = persistent_empty((experts, 2 * local_inter, hidden // 2),
                                           dtype=torch.uint8, device=self.device)
@@ -538,7 +550,7 @@ class Gemma4WeightLoader(DirectWeightLoader):
                     (slice(None), slice(r0 // 16, r1 // 16)),
                 ),
             ):
-                base = f"{prefix}.experts.{expert}.{proj}"
+                base = f"{experts_prefix}.{expert}.{proj}"
                 w = self._sources[f"{base}.{w_suffix}"][w_ext]
                 s = self._sources[f"{base}.weight_scale"][s_ext]
                 g = self._sources[f"{base}.{g_suffix}"]
