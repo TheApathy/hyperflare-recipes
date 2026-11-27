@@ -134,8 +134,10 @@ class DraftWeightLoader(DirectWeightLoader):
                 "q_norm": q_norm,
                 "q_proj": self._matrix(f"{prefix}.self_attn.q_proj.weight", (local_q, c.hidden), rows=(q0, q1)),
                 "o_proj": self._matrix(f"{prefix}.self_attn.o_proj.weight", (c.hidden, local_q), columns=(q0, q1)),
-                "gate_proj": self._matrix(f"{prefix}.mlp.gate_proj.weight", (local_inter, c.hidden), rows=(r0, r1)),
-                "up_proj": self._matrix(f"{prefix}.mlp.up_proj.weight", (local_inter, c.hidden), rows=(r0, r1)),
+                "gate_up_proj": self.load_linear_group(
+                    (f"{prefix}.mlp.gate_proj", f"{prefix}.mlp.up_proj"),
+                    row_ranges=((r0, r1), (r0, r1)),
+                ),
                 "down_proj": self._matrix(f"{prefix}.mlp.down_proj.weight", (c.hidden, local_inter), columns=(r0, r1)),
             })
         return DraftWeights(
@@ -309,6 +311,151 @@ class Gemma4WeightLoader(DirectWeightLoader):
         )
         return replace(weight, in_features=logical_k)
 
+    def _load_fp8_channel_linear_group(self, prefixes: tuple[str, ...], *, row_ranges) -> torch.Tensor:
+        parts = []
+        total_rows = 0
+        cols = None
+        for prefix, rows in zip(prefixes, row_ranges, strict=True):
+            source = self._sources[f"{prefix}.weight"]
+            scale = self._sources[f"{prefix}.weight_scale"]
+            if source.ndim != 2 or source.dtype != torch.float8_e4m3fn:
+                raise ValueError(f"{prefix}: FP8_CHANNEL weight must be a 2D float8_e4m3fn tensor")
+            if scale.ndim != 2 or scale.shape != (source.shape[0], 1) or scale.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f"{prefix}: FP8_CHANNEL weight_scale must have shape ({source.shape[0]}, 1)")
+            r0, r1 = _aligned_range(rows, source.shape[0], 1)
+            c0, c1 = _aligned_range(None, source.shape[1], 1)
+            width = c1 - c0
+            if cols is None:
+                cols = width
+            elif width != cols:
+                raise ValueError("fused FP8_CHANNEL projections must share input width")
+            parts.append((source[r0:r1, c0:c1], scale[r0:r1, :], r1 - r0))
+            total_rows += r1 - r0
+        dequantized = persistent_empty((total_rows, cols), dtype=torch.bfloat16, device=self.device)
+        offset = 0
+        for src, scl, count in parts:
+            raw_w = torch.empty((count, cols), dtype=src.dtype, device=self.device)
+            raw_s = torch.empty((count, 1), dtype=scl.dtype, device=self.device)
+            self._copy(raw_w, src)
+            self._copy(raw_s, scl)
+            self._session.flush()
+            dequantized[offset : offset + count].copy_(raw_w.float() * raw_s.float())
+            offset += count
+        record_numeric_tensor(dequantized)
+        return dequantized
+
+    def _compressed_nvfp4_calibration(self, prefix: str) -> tuple[int, int]:
+        w_global = self._sources[f"{prefix}.weight_global_scale"]
+        in_global = self._sources[f"{prefix}.input_global_scale"]
+        for suffix, scalar in (("weight_global_scale", w_global), ("input_global_scale", in_global)):
+            if (
+                scalar.dtype != torch.float32
+                or scalar.numel() != 1
+                or not bool((torch.isfinite(scalar) & (scalar > 0)).all())
+            ):
+                raise ValueError(f"{prefix}.{suffix} must be a positive finite FP32 scalar")
+        return (
+            int(w_global.reshape(()).view(torch.int32).item()),
+            int(in_global.reshape(()).view(torch.int32).item()),
+        )
+
+    def _load_compressed_nvfp4_linear_group(self, prefixes: tuple[str, ...], *, row_ranges):
+        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from b12x.gemm.blockscaled import pack_weight
+
+        parts = []
+        logical_k = None
+        total_rows = 0
+        for prefix, rows in zip(prefixes, row_ranges, strict=True):
+            source = self._sources[f"{prefix}.weight_packed"]
+            scale = self._sources[f"{prefix}.weight_scale"]
+            if source.ndim != 2 or source.dtype != torch.uint8:
+                raise ValueError(f"{prefix}: compressed-tensors NVFP4 weight_packed must be a 2D uint8 tensor")
+            n, packed_k = source.shape
+            k = packed_k * 2
+            if scale.dtype != torch.float8_e4m3fn or scale.shape != (n, k // 16):
+                raise ValueError(f"{prefix}: compressed-tensors NVFP4 weight_scale must match 16-value blocks")
+            r0, r1 = _aligned_range(rows, n, 1)
+            c0, c1 = _aligned_range(None, k, 16)
+            part_k = c1 - c0
+            if logical_k is None:
+                logical_k = part_k
+            elif part_k != logical_k:
+                raise ValueError("fused compressed-tensors NVFP4 projections must share input width")
+            parts.append((source[r0:r1, c0 // 2 : c1 // 2], scale[r0:r1, c0 // 16 : c1 // 16], r1 - r0))
+            total_rows += r1 - r0
+        stored_k = (logical_k + 127) // 128 * 128
+        values = persistent_zeros((total_rows, stored_k // 2), dtype=torch.uint8, device=self.device)
+        scales = torch.zeros((total_rows, stored_k // 16), dtype=torch.float8_e4m3fn, device=self.device)
+        w_global = self._sources[f"{prefixes[0]}.weight_global_scale"]
+        in_global = self._sources[f"{prefixes[0]}.input_global_scale"]
+        raw_gain = torch.empty(w_global.shape, dtype=torch.float32, device=self.device)
+        activation_scale = persistent_empty(in_global.shape, dtype=torch.float32, device=self.device)
+        offset = 0
+        for src, scl, count in parts:
+            values_slice = values[offset : offset + count, : logical_k // 2]
+            scales_slice = scales[offset : offset + count, : logical_k // 16]
+            self._copy(values_slice, src)
+            self._copy(scales_slice, scl)
+            offset += count
+        self._copy(raw_gain, w_global)
+        self._copy(activation_scale, in_global)
+        self._session.flush()
+        gain = persistent_empty(raw_gain.shape, dtype=raw_gain.dtype, device=self.device)
+        torch.reciprocal(raw_gain, out=gain)
+        record_numeric_tensor(gain)
+        record_numeric_tensor(activation_scale)
+        weight = pack_weight(
+            values,
+            swizzle_block_scale(scales, allocate=persistent_empty),
+            recipe="nvfp4",
+            global_scale=gain,
+            global_scale_kind="multiplier",
+            activation_global_scale=activation_scale,
+            allocate=persistent_empty,
+        )
+        return replace(weight, in_features=logical_k)
+
+    def _try_checked_fused_linear(
+        self,
+        prefixes: tuple[str, ...],
+        expected_shape: tuple[int, int],
+        *,
+        row_ranges,
+    ):
+        """Fuse row-aligned projections when format and global scales match exactly."""
+        specs = tuple(self.config.quantization.get(name) for name in prefixes)
+        algos = tuple(None if spec is None else spec.get("quant_algo") for spec in specs)
+        if len(set(algos)) != 1:
+            return None
+        algo = algos[0]
+        if algo is None:
+            if any(self._sources[f"{name}.weight"].dtype != torch.bfloat16 for name in prefixes):
+                return None
+            weight = self.load_linear_group(prefixes, row_ranges=row_ranges)
+        elif algo == "FP8_CHANNEL":
+            weight = self._load_fp8_channel_linear_group(prefixes, row_ranges=row_ranges)
+        elif algo == "COMPRESSED_NVFP4":
+            calibrations = {self._compressed_nvfp4_calibration(name) for name in prefixes}
+            if len(calibrations) != 1:
+                return None
+            weight = self._load_compressed_nvfp4_linear_group(prefixes, row_ranges=row_ranges)
+        else:
+            formats = {self.linear_format(name) for name in prefixes}
+            if len(formats) != 1:
+                return None
+            fmt = next(iter(formats))
+            if fmt == "nvfp4" and len({self._nvfp4_calibration(name) for name in prefixes}) != 1:
+                return None
+            if fmt == "tensor_fp8" and len({self._tensor_fp8_calibration(name) for name in prefixes}) != 1:
+                return None
+            weight = self.load_linear_group(prefixes, row_ranges=row_ranges)
+        if _linear_shape(weight) != expected_shape:
+            raise ValueError(
+                f"{'+'.join(prefixes)}: expected fused projection shape {expected_shape}, got {_linear_shape(weight)}"
+            )
+        return weight
+
     def _checked_linear(self, name: str, expected_shape: tuple[int, int], *, rows=None, columns=None):
         spec = self.config.quantization.get(name)
         if spec is None:
@@ -425,22 +572,44 @@ class Gemma4WeightLoader(DirectWeightLoader):
             "post_feedforward_layernorm": loaded[f"{prefix}.post_feedforward_layernorm.weight"],
             "layer_scalar": loaded[f"{prefix}.layer_scalar"],
             "q_norm": loaded[f"{prefix}.self_attn.q_norm.weight"],
-            "q_proj": self._checked_linear(f"{prefix}.self_attn.q_proj", (local_q, c.hidden), rows=q_rows),
             "o_proj": self._checked_linear(f"{prefix}.self_attn.o_proj", (c.hidden, local_q), columns=q_rows),
-            "gate_proj": self._checked_linear(f"{prefix}.mlp.gate_proj", (local_inter, c.hidden), rows=inter_range),
-            "up_proj": self._checked_linear(f"{prefix}.mlp.up_proj", (local_inter, c.hidden), rows=inter_range),
             "down_proj": self._checked_linear(f"{prefix}.mlp.down_proj", (c.hidden, local_inter), columns=inter_range),
         }
-        if not shared_kv:
+        fused_gate_up = self._try_checked_fused_linear(
+            (f"{prefix}.mlp.gate_proj", f"{prefix}.mlp.up_proj"),
+            (2 * local_inter, c.hidden),
+            row_ranges=(inter_range, inter_range),
+        )
+        if fused_gate_up is not None:
+            layer["gate_up_proj"] = fused_gate_up
+        else:
+            layer["gate_proj"] = self._checked_linear(f"{prefix}.mlp.gate_proj", (local_inter, c.hidden), rows=inter_range)
+            layer["up_proj"] = self._checked_linear(f"{prefix}.mlp.up_proj", (local_inter, c.hidden), rows=inter_range)
+        if shared_kv:
+            layer["q_proj"] = self._checked_linear(f"{prefix}.self_attn.q_proj", (local_q, c.hidden), rows=q_rows)
+        else:
             k_norm = loaded[f"{prefix}.self_attn.k_norm.weight"]
             if k_norm.shape != (dim,):
                 raise ValueError(f"{prefix}.self_attn.k_norm.weight: shape differs from head_dim")
             layer["k_norm"] = k_norm
-            layer["k_proj"] = self._checked_linear(f"{prefix}.self_attn.k_proj", (local_kv, c.hidden), rows=kv_rows)
-            if c.layer_has_v_proj(index):
-                layer["v_proj"] = self._checked_linear(
-                    f"{prefix}.self_attn.v_proj", (local_kv, c.hidden), rows=kv_rows
-                )
+            has_v = c.layer_has_v_proj(index)
+            qkv_prefixes = (
+                (f"{prefix}.self_attn.q_proj", f"{prefix}.self_attn.k_proj", f"{prefix}.self_attn.v_proj")
+                if has_v
+                else (f"{prefix}.self_attn.q_proj", f"{prefix}.self_attn.k_proj")
+            )
+            qkv_ranges = (q_rows, kv_rows, kv_rows) if has_v else (q_rows, kv_rows)
+            qkv_rows = local_q + local_kv * (2 if has_v else 1)
+            fused_qkv = self._try_checked_fused_linear(qkv_prefixes, (qkv_rows, c.hidden), row_ranges=qkv_ranges)
+            if fused_qkv is not None:
+                layer["qkv_proj"] = fused_qkv
+            else:
+                layer["q_proj"] = self._checked_linear(f"{prefix}.self_attn.q_proj", (local_q, c.hidden), rows=q_rows)
+                layer["k_proj"] = self._checked_linear(f"{prefix}.self_attn.k_proj", (local_kv, c.hidden), rows=kv_rows)
+                if has_v:
+                    layer["v_proj"] = self._checked_linear(
+                        f"{prefix}.self_attn.v_proj", (local_kv, c.hidden), rows=kv_rows
+                    )
         if c.ple_dim > 0:
             ple_norm = loaded[f"{prefix}.post_per_layer_input_norm.weight"]
             if ple_norm.shape != (c.hidden,):

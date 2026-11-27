@@ -105,15 +105,45 @@ class PreparedAttention:
             return declaration_tensor(examples, "attention." + role, shape, dtype, source.device)
 
         self.q_norm = weights["q_norm"]
-        self.q_raw = zeros("q_raw", (tokens, self.heads * self.dim))
         self.q_full = zeros("q_full", (q_cap, self.heads, self.dim))
         self.q = self.q_full[:tokens]
         self.attended = zeros("attended", (tokens, self.heads * self.dim))
         self.partial_output = zeros("partial_output", (tokens, config.hidden))
         self.output = zeros("output", (tokens, config.hidden))
-        self.q_proj = prepare_projection(
-            source, weights["q_proj"], self.q_raw, session=session, name=name + ".q_proj", workspace=workspace
+        self.has_v = (not self.shared_kv) and (
+            config.layer_has_v_proj(layer) if hasattr(config, "layer_has_v_proj") else ("v_proj" in weights)
         )
+        self.qkv_proj = None
+        self.q_proj = None
+        self.k_proj = None
+        self.v_proj = None
+        if "qkv_proj" in weights and not self.shared_kv:
+            self.k_norm = weights["k_norm"]
+            self.key = zeros("key", (tokens, self.kv_heads, self.dim))
+            qkv_width = self.heads * self.dim + self.kv_heads * self.dim * (2 if self.has_v else 1)
+            self.qkv_raw = zeros("qkv_raw", (tokens, qkv_width))
+            self.qkv_proj = prepare_projection(
+                source, weights["qkv_proj"], self.qkv_raw, session=session, name=name + ".qkv_proj", workspace=workspace
+            )
+        else:
+            self.q_raw = zeros("q_raw", (tokens, self.heads * self.dim))
+            self.q_proj = prepare_projection(
+                source, weights["q_proj"], self.q_raw, session=session, name=name + ".q_proj", workspace=workspace
+            )
+            if not self.shared_kv:
+                self.k_norm = weights["k_norm"]
+                self.k_raw = zeros("k_raw", (tokens, self.kv_heads * self.dim))
+                self.key = zeros("key", (tokens, self.kv_heads, self.dim))
+                self.k_proj = prepare_projection(
+                    source, weights["k_proj"], self.k_raw, session=session, name=name + ".k_proj", workspace=workspace
+                )
+                if "v_proj" in weights:
+                    self.v_raw = zeros("v_raw", (tokens, self.kv_heads * self.dim))
+                    self.v_proj = prepare_projection(
+                        source, weights["v_proj"], self.v_raw, session=session, name=name + ".v_proj", workspace=workspace
+                    )
+                else:
+                    self.v_raw = self.k_raw
         self.o_proj = prepare_projection(
             self.attended,
             weights["o_proj"],
@@ -130,23 +160,6 @@ class PreparedAttention:
             coordinator=coordinator,
             name=name + ".reduce",
         )
-
-        self.k_proj = None
-        self.v_proj = None
-        if not self.shared_kv:
-            self.k_norm = weights["k_norm"]
-            self.k_raw = zeros("k_raw", (tokens, self.kv_heads * self.dim))
-            self.key = zeros("key", (tokens, self.kv_heads, self.dim))
-            self.k_proj = prepare_projection(
-                source, weights["k_proj"], self.k_raw, session=session, name=name + ".k_proj", workspace=workspace
-            )
-            if "v_proj" in weights:
-                self.v_raw = zeros("v_raw", (tokens, self.kv_heads * self.dim))
-                self.v_proj = prepare_projection(
-                    source, weights["v_proj"], self.v_raw, session=session, name=name + ".v_proj", workspace=workspace
-                )
-            else:
-                self.v_raw = self.k_raw
 
         if self.is_sliding:
             key_cache, value_cache = pool.attention(layer, config, shard=shard)
@@ -260,7 +273,7 @@ class PreparedAttention:
             )
 
         self.q_cap = q_cap
-        for projection in (self.q_proj, self.o_proj, self.k_proj, self.v_proj):
+        for projection in (self.qkv_proj, self.q_proj, self.o_proj, self.k_proj, self.v_proj):
             if projection is not None:
                 projection.functional(session=session)
         self.reduce.functional(session=session)
@@ -273,7 +286,7 @@ class PreparedAttention:
             if operation is not None:
                 setattr(self, field, operation.functional(session=session, page_table=None,
                     cache_seqlens=None, cu_seqlens_q=None))
-        for field in ("q_raw", "q_full", "q", "attended", "partial_output", "output", "k_raw", "key",
+        for field in ("qkv_raw", "q_raw", "q_full", "q", "attended", "partial_output", "output", "k_raw", "key",
                       "v_raw", "value", "value_lo", "value_hi", "attended_lo_full", "attended_hi_full",
                       "attended_lo", "attended_hi"):
             if hasattr(self, field):
@@ -281,15 +294,26 @@ class PreparedAttention:
 
     def __call__(self, source, cos, sin, *, metadata, cache_metadata):
         tokens = source.shape[0]
-        raw = self.q_proj(source)
-        q = rms_norm(raw.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
+        qkv_proj = getattr(self, "qkv_proj", None)
+        if qkv_proj is not None:
+            qkv = qkv_proj(source)
+            q_width = self.heads * self.dim
+            kv_width = self.kv_heads * self.dim
+            raw = qkv[:, :q_width]
+            k_raw = qkv[:, q_width : q_width + kv_width]
+            v_raw = qkv[:, q_width + kv_width :] if self.has_v else k_raw
+        else:
+            raw = self.q_proj(source)
+            k_raw = v_raw = None
+        q = rms_norm(raw.reshape(tokens, self.heads, self.dim), self.q_norm, self.eps)
         query = apply_rotary_pos_emb(q, cos, sin)
         if not self.shared_kv:
-            k_raw = self.k_proj(source)
-            v_raw = k_raw if self.v_proj is None else self.v_proj(source)
-            k = rms_norm(k_raw.view(tokens, self.kv_heads, self.dim), self.k_norm, self.eps)
+            if qkv_proj is None:
+                k_raw = self.k_proj(source)
+                v_raw = k_raw if self.v_proj is None else self.v_proj(source)
+            k = rms_norm(k_raw.reshape(tokens, self.kv_heads, self.dim), self.k_norm, self.eps)
             key = apply_rotary_pos_emb(k, cos, sin)
-            value = rms_norm_no_scale(v_raw.view(tokens, self.kv_heads, self.dim), self.eps)
+            value = rms_norm_no_scale(v_raw.reshape(tokens, self.kv_heads, self.dim), self.eps)
             if self.is_sliding:
                 self.writer(key, value, cache_metadata.slots)
             else:

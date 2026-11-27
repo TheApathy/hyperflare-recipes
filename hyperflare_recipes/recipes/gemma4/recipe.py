@@ -44,6 +44,15 @@ class Gemma4Parameters(RecipeParameters):
              "D_KL ~ 6e-8) on SM120/121 GPUs to cut head memory traffic 1.88x",
         status_label=lambda v: "INT8 block-32 LM head" if v == "int8-block32" else None,
     )
+    deterministic: bool = param(
+        False,
+        flag="--deterministic",
+        group="advanced options",
+        boolean_optional=True,
+        scope=ParameterScope.DEPLOYMENT,
+        help="use batch-invariant dense/MoE/LM-head lowering across M for bit-exact prefix and batch repeatability",
+        status_label=lambda v: "deterministic batch-invariant execution" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)

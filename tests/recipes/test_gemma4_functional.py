@@ -210,3 +210,212 @@ def test_gemma4_moe_direct_nvfp4_decode_functional_and_pickle():
     assert restored.use_direct_nvfp4_decode is True
     assert restored._direct_compiled is None
     assert restored._direct_experts == "sentinel_experts"
+
+
+@pytest.mark.parametrize("has_v", [False, True])
+def test_gemma4_fused_qkv_matches_separate_projections(has_v):
+    from hyperflare_recipes.recipes.gemma4.attention import PreparedAttention, rms_norm, rms_norm_no_scale
+
+    def make_attn(*, fused: bool):
+        attn = PreparedAttention.__new__(PreparedAttention)
+        attn.heads, attn.kv_heads, attn.dim, attn.q_cap = 2, 1, 4, 4
+        attn.shared_kv, attn.is_sliding, attn.has_v = False, has_v, has_v
+        attn.eps = 1e-6
+        attn.q_norm = torch.linspace(0.5, 1.5, 4)
+        attn.k_norm = torch.linspace(0.8, 1.2, 4)
+        attn.o_proj = lambda source: source
+        attn.reduce = lambda source: source
+        attn.written = []
+        attn.writer = attn.writer_v = attn.writer_k = lambda k, v, s: attn.written.append((k.clone(), v.clone()))
+        attn.attention = lambda q, **kw: q
+        attn.attention_lo = lambda q, **kw: q[..., :2]
+        attn.attention_hi = lambda q, **kw: q[..., 2:]
+        w_q = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8) * 0.05
+        w_k = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8) * 0.03
+        w_v = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8) * 0.07
+        if fused:
+            w_qkv = torch.cat((w_q, w_k, w_v), dim=0) if has_v else torch.cat((w_q, w_k), dim=0)
+            attn.qkv_proj = lambda src, w=w_qkv: src @ w.T
+            attn.q_proj = attn.k_proj = attn.v_proj = None
+        else:
+            attn.qkv_proj = None
+            attn.q_proj = lambda src, w=w_q: src @ w.T
+            attn.k_proj = lambda src, w=w_k: src @ w.T
+            attn.v_proj = (lambda src, w=w_v: src @ w.T) if has_v else None
+        return attn
+
+    metadata = SimpleNamespace(page_table=torch.tensor([[3, 4]]), query_start_loc=torch.tensor([0, 2]))
+    bindings = SimpleNamespace(slots=torch.tensor([384, 385]), lengths=torch.tensor([2]))
+    source = (torch.arange(16, dtype=torch.float32).reshape(2, 8) * 0.25).to(torch.bfloat16)
+    cos = torch.ones(2, 4, dtype=torch.bfloat16)
+    sin = torch.zeros(2, 4, dtype=torch.bfloat16)
+
+    separate = make_attn(fused=False)
+    fused = make_attn(fused=True)
+    out_sep = separate(source, cos, sin, metadata=metadata, cache_metadata=bindings)
+    out_fus = fused(source, cos, sin, metadata=metadata, cache_metadata=bindings)
+    assert torch.equal(out_sep, out_fus)
+    assert len(separate.written) == len(fused.written)
+    for (k0, v0), (k1, v1) in zip(separate.written, fused.written, strict=True):
+        assert torch.equal(k0, k1)
+        assert torch.equal(v0, v1)
+
+
+def test_gemma4_fused_gate_up_matches_separate_projections():
+    from hyperflare_recipes.recipes.gemma4.decoder import PreparedLayer
+
+    def make_layer(*, fused: bool):
+        layer = PreparedLayer.__new__(PreparedLayer)
+        layer.eps = 1e-6
+        layer.input_layernorm = torch.ones(8, dtype=torch.bfloat16)
+        layer.post_attention_layernorm = torch.ones(8, dtype=torch.bfloat16)
+        layer.pre_feedforward_layernorm = torch.ones(8, dtype=torch.bfloat16)
+        layer.post_feedforward_layernorm = torch.ones(8, dtype=torch.bfloat16)
+        layer.layer_scalar = torch.tensor([1.0], dtype=torch.bfloat16)
+        layer.self_attn = lambda x, cos, sin, **kw: x
+        layer.down_proj = lambda x: x.repeat(1, 2)
+        layer.mlp_reduce = lambda x: x
+        layer.moe = None
+        layer.ple_gate = None
+        w_g = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8) * 0.04
+        w_u = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8) * 0.06
+        if fused:
+            w_gu = torch.cat((w_g, w_u), dim=0)
+            layer.gate_up_proj = lambda src, w=w_gu: src @ w.T
+            layer.gate_proj = layer.up_proj = None
+        else:
+            layer.gate_up_proj = None
+            layer.gate_proj = lambda src, w=w_g: src @ w.T
+            layer.up_proj = lambda src, w=w_u: src @ w.T
+        return layer
+
+    x = (torch.arange(16, dtype=torch.float32).reshape(2, 8) * 0.1).to(torch.bfloat16)
+    out_sep = make_layer(fused=False)(x, None, None, metadata=None, cache_metadata=None)
+    out_fus = make_layer(fused=True)(x, None, None, metadata=None, cache_metadata=None)
+    assert torch.equal(out_sep, out_fus)
+
+
+def test_gemma4_deterministic_parameter_and_nvfp4_tile_invariance():
+    from hyperflare_recipes.recipes.gemma4.moe import _nvfp4_tile_config
+    from hyperflare_recipes.recipes.gemma4.recipe import Gemma4Parameters
+
+    assert Gemma4Parameters().deterministic is False
+    assert Gemma4Parameters(deterministic=True).deterministic is True
+    assert _nvfp4_tile_config(1, deterministic=False) == (16, 64, 64, 128, 4, 3)
+    assert _nvfp4_tile_config(512, deterministic=False) == (64, 64, 128, 128, 8, 3)
+    assert _nvfp4_tile_config(1, deterministic=True) == _nvfp4_tile_config(512, deterministic=True) == (
+        16, 64, 64, 128, 4, 3
+    )
+
+
+def test_gemma4_weight_loader_fuses_bf16_fp8_and_matching_nvfp4_and_falls_back_on_mismatch(monkeypatch):
+    import b12x.gemm.blockscaled as blockscaled
+    from dataclasses import dataclass
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.gemma4.weights import Gemma4WeightLoader
+
+    @dataclass(frozen=True)
+    class _FakePacked:
+        out_features: int
+        in_features: int
+        values: torch.Tensor
+        global_scale: torch.Tensor
+        activation_global_scale: torch.Tensor
+
+    monkeypatch.setattr(
+        blockscaled,
+        "pack_weight",
+        lambda values, scales, *, global_scale, activation_global_scale=None, **kw: _FakePacked(
+            out_features=int(values.shape[0]),
+            in_features=int(values.shape[1]) * 2,
+            values=values,
+            global_scale=global_scale,
+            activation_global_scale=activation_global_scale,
+        ),
+    )
+
+    class _DummySession:
+        def flush(self):
+            pass
+
+    def make_loader(sources, quant):
+        cfg = SimpleNamespace(text_prefix="model.language_model", quantization=quant)
+        manifest = SimpleNamespace(tensors=sources)
+        loader = Gemma4WeightLoader(manifest, "cpu", config=cfg, shard=TensorParallelShard(0, 1))
+        loader._session = _DummySession()
+        loader._sources = sources
+        loader._copy = lambda dst, src, *, numeric=True: dst.copy_(src)
+        return loader
+
+    # 1. Plain BF16 fusion
+    w_g = torch.randn((16, 128), dtype=torch.bfloat16)
+    w_u = torch.randn((16, 128), dtype=torch.bfloat16)
+    loader = make_loader({"g.weight": w_g, "u.weight": w_u}, {})
+    fused_bf16 = loader._try_checked_fused_linear(("g", "u"), (32, 128), row_ranges=(None, None))
+    assert isinstance(fused_bf16, torch.Tensor)
+    assert torch.equal(fused_bf16, torch.cat((w_g, w_u), dim=0))
+
+    # 2. FP8_CHANNEL fusion
+    fp8_g = torch.ones((16, 128), dtype=torch.float8_e4m3fn)
+    fp8_u = (torch.ones((16, 128)) * 2.0).to(torch.float8_e4m3fn)
+    s_g = torch.full((16, 1), 0.5, dtype=torch.float32)
+    s_u = torch.full((16, 1), 0.25, dtype=torch.float32)
+    quant_fp8 = {"g": {"quant_algo": "FP8_CHANNEL"}, "u": {"quant_algo": "FP8_CHANNEL"}}
+    loader = make_loader(
+        {"g.weight": fp8_g, "g.weight_scale": s_g, "u.weight": fp8_u, "u.weight_scale": s_u},
+        quant_fp8,
+    )
+    fused_fp8 = loader._try_checked_fused_linear(("g", "u"), (32, 128), row_ranges=(None, None))
+    assert isinstance(fused_fp8, torch.Tensor) and fused_fp8.dtype == torch.bfloat16
+    assert torch.allclose(fused_fp8[:16], torch.full((16, 128), 0.5, dtype=torch.bfloat16))
+    assert torch.allclose(fused_fp8[16:], torch.full((16, 128), 0.5, dtype=torch.bfloat16))
+
+    # 3. ModelOpt NVFP4: mismatched weight_scale_2 falls back cleanly to None; matching fuses.
+    def nvfp4_sources(ws2_u: float):
+        return {
+            "g.weight": torch.full((16, 64), 0x11, dtype=torch.uint8),
+            "g.weight_scale": torch.ones((16, 8), dtype=torch.float8_e4m3fn),
+            "g.weight_scale_2": torch.tensor(0.25, dtype=torch.float32),
+            "g.input_scale": torch.tensor(0.5, dtype=torch.float32),
+            "u.weight": torch.full((16, 64), 0x22, dtype=torch.uint8),
+            "u.weight_scale": torch.ones((16, 8), dtype=torch.float8_e4m3fn),
+            "u.weight_scale_2": torch.tensor(ws2_u, dtype=torch.float32),
+            "u.input_scale": torch.tensor(0.5, dtype=torch.float32),
+        }
+
+    quant_nvfp4 = {
+        "g": {"quant_algo": "NVFP4", "group_size": 16},
+        "u": {"quant_algo": "NVFP4", "group_size": 16},
+    }
+    mismatch = make_loader(nvfp4_sources(0.5), quant_nvfp4)
+    assert mismatch._try_checked_fused_linear(("g", "u"), (32, 128), row_ranges=(None, None)) is None
+    matched = make_loader(nvfp4_sources(0.25), quant_nvfp4)
+    fused_nvfp4 = matched._try_checked_fused_linear(("g", "u"), (32, 128), row_ranges=(None, None))
+    assert fused_nvfp4 is not None
+    assert fused_nvfp4.out_features == 32 and fused_nvfp4.in_features == 128
+    assert torch.all(fused_nvfp4.values[:16] == 0x11) and torch.all(fused_nvfp4.values[16:] == 0x22)
+
+    # 4. COMPRESSED_NVFP4: mismatched global scale falls back cleanly; matching fuses.
+    def compressed_sources(wgs_u: float):
+        return {
+            "g.weight_packed": torch.full((16, 64), 0x33, dtype=torch.uint8),
+            "g.weight_scale": torch.ones((16, 8), dtype=torch.float8_e4m3fn),
+            "g.weight_global_scale": torch.tensor(4.0, dtype=torch.float32),
+            "g.input_global_scale": torch.tensor(2.0, dtype=torch.float32),
+            "u.weight_packed": torch.full((16, 64), 0x44, dtype=torch.uint8),
+            "u.weight_scale": torch.ones((16, 8), dtype=torch.float8_e4m3fn),
+            "u.weight_global_scale": torch.tensor(wgs_u, dtype=torch.float32),
+            "u.input_global_scale": torch.tensor(2.0, dtype=torch.float32),
+        }
+
+    quant_comp = {"g": {"quant_algo": "COMPRESSED_NVFP4"}, "u": {"quant_algo": "COMPRESSED_NVFP4"}}
+    assert make_loader(compressed_sources(8.0), quant_comp)._try_checked_fused_linear(
+        ("g", "u"), (32, 128), row_ranges=(None, None)
+    ) is None
+    fused_comp = make_loader(compressed_sources(4.0), quant_comp)._try_checked_fused_linear(
+        ("g", "u"), (32, 128), row_ranges=(None, None)
+    )
+    assert fused_comp is not None
+    assert fused_comp.out_features == 32 and fused_comp.in_features == 128
+    assert torch.all(fused_comp.values[:16] == 0x33) and torch.all(fused_comp.values[16:] == 0x44)
+    assert torch.allclose(fused_comp.global_scale, torch.tensor(0.25))

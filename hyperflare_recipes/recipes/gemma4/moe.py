@@ -94,14 +94,16 @@ from hyperflare_recipes.components.bf16_experts import (
 )
 
 
-def _nvfp4_tile_config(tokens: int) -> tuple[int, int, int, int, int, int]:
+def _nvfp4_tile_config(tokens: int, *, deterministic: bool = False) -> tuple[int, int, int, int, int, int]:
     """Select (tile_m, tile_n_stage1, tile_n_stage2, tile_k, num_warps, num_stages) for NVFP4 MoE.
 
     Small decode batches keep tile_m=16 and 4 warps to preserve SM occupancy across active experts.
     Larger prefill batches widen tile_m=64 (and stage-2 tile_n=128) with 8 warps so each expert's
     weights stream once per 64 routed rows with zero register spills on SM120/SM121.
+    Under deterministic=True, pin one M-invariant tile geometry across all token counts so
+    prefill, decode, and batched verification execute identical reduction trees.
     """
-    if tokens > 64:
+    if not deterministic and tokens > 64:
         return 64, 64, 128, 128, 8, 3
     return 16, 64, 64, 128, 4, 3
 
@@ -379,13 +381,16 @@ class PreparedMoE:
         self.num_valid_tokens = num_valid_tokens
         tokens = source.shape[0]
         experts = weights["experts"]
+        deterministic = bool(getattr(session, "deterministic_output", False))
         is_bf16 = isinstance(experts, BF16ExpertsWeight)
         if is_bf16:
             tile_m, tile_n_s1, tile_n_s2, tile_k, stage_warps, stage_stages = (
                 BLOCK_M, BLOCK_N, BLOCK_N, BLOCK_K, 4, None,
             )
         else:
-            tile_m, tile_n_s1, tile_n_s2, tile_k, stage_warps, stage_stages = _nvfp4_tile_config(tokens)
+            tile_m, tile_n_s1, tile_n_s2, tile_k, stage_warps, stage_stages = _nvfp4_tile_config(
+                tokens, deterministic=deterministic
+            )
         total_pairs = tokens * self.top_k
         max_tiles = min(total_pairs, triton.cdiv(total_pairs, tile_m) + self.num_experts)
         max_padded_rows = max_tiles * tile_m
@@ -427,6 +432,7 @@ class PreparedMoE:
 
         self.use_direct_nvfp4_decode = bool(
             not is_bf16
+            and not deterministic
             and tokens <= NVFP4_GEGLU_DECODE_MAX_TOKENS
             and self.hidden % 32 == 0
             and self.inter % 32 == 0
