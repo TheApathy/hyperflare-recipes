@@ -488,3 +488,20 @@ def test_local_qwen38_flash_hybrid_and_dflash2_checkpoints_validate_on_cpu():
     validate_metadata(draft_manifest, draft_cfg)
     assert len(draft_manifest.tensors) == 81
     assert draft_cfg.block_size == 8
+
+
+def test_draft_headers_sha256_hashes_indexed_checkpoint_shards(tmp_path):
+    from safetensors.torch import save_file
+
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir()
+    save_file({"weight": torch.zeros((2, 2), dtype=torch.bfloat16)}, str(draft_dir / "model.safetensors"))
+
+    digest = bootstrap_mod._draft_headers_sha256(draft_dir)
+    indexed = inspect_indexed_checkpoint(draft_dir)
+    expected = hashlib.sha256(
+        indexed.shards[0].path.encode() + b"\0" + bytes.fromhex(indexed.shards[0].header_sha256)
+    ).hexdigest()
+    assert digest == expected
+    assert bootstrap_mod._draft_headers_sha256(None) is None
+    assert bootstrap_mod._draft_headers_sha256(tmp_path / "missing") is None

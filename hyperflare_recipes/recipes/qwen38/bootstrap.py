@@ -374,7 +374,11 @@ def _draft_headers_sha256(snapshot):
         return None
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 
-    return inspect_indexed_checkpoint(path).headers_sha256
+    indexed = inspect_indexed_checkpoint(path)
+    digest = hashlib.sha256()
+    for shard in indexed.shards:
+        digest.update(shard.path.encode() + b"\0" + bytes.fromhex(shard.header_sha256))
+    return digest.hexdigest()
 
 
 def _identity(manifest, world_size=1, *, config=None, draft_config=None):
