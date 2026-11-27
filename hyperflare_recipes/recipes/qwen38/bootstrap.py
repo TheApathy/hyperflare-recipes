@@ -576,7 +576,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         head = weights.tree.lm_head.weight
         if head.dtype != torch.bfloat16:
             raise ValueError("INT8 block-32 LM head conversion requires BF16 checkpoint vocabulary weights")
-        weights.tree.lm_head.weight = int8_block32_lm_head(head)
+        quantized_head = int8_block32_lm_head(head)
+        weights.tree.lm_head.weight = torch.nn.Parameter(
+            torch.empty_like(head, device="meta"), requires_grad=False
+        )
+        weights = replace(weights, lm_head_weight=quantized_head)
         del head
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
@@ -937,7 +941,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     if not prefill_only:
                         name = f"resume{capacity}" + suffix
                         resume = PreparedResume(inputs, requests, state, scratch.sample_hidden[:capacity],
-                            scratch.logits[:capacity], weights.tree.lm_head.weight, completion, frame, sequence,
+                            scratch.logits[:capacity], weights.head_weight, completion, frame, sequence,
                             session=session, name=name, vocabulary_runtime=vocabulary_collective,
                             result_runtime=result_collective,
                             local_logits=None if scratch.local_logits is None else scratch.local_logits[:capacity],
@@ -1119,7 +1123,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         from .export import disposable_ranges
 
         export_zero_ranges = disposable_ranges(cache=final_cache)
-        prepared = PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head}, components={
+        weight_roots = {'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head}
+        weight_components = {
             'tree.model.language_model.embed_tokens': 'embedding',
             'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
             'tree.lm_head': 'head',
@@ -1127,7 +1132,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             'mtp': 'mtp',
             'draft': 'draft',
             'draft_head': 'head',
-        }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+        }
+        if weights.lm_head_weight is not None:
+            weight_roots['lm_head'] = weights.lm_head_weight
+            weight_components['lm_head'] = 'head'
+        prepared = PreparedModel(rebuild_weights=declare_weights(weight_roots, components=weight_components, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
             benchmark_state=bench_state, benchmark_pool=state if bench_state is not None else None,
             benchmark_requests=requests if bench_state is not None else None,
             benchmark_observers=None if observers is None else observers.observers,

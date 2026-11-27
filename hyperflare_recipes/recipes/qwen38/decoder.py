@@ -130,6 +130,11 @@ class ModelWeights:
     vision: VisionWeights | None
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
+    lm_head_weight: object | None = None
+
+    @property
+    def head_weight(self):
+        return self.tree.lm_head.weight if self.lm_head_weight is None else self.lm_head_weight
 
     @classmethod
     def load(cls, manifest: CheckpointManifest, device: torch.device,
@@ -653,24 +658,25 @@ class PreparedDecoder:
         else:
             state.prepare_rope_delta()
         state.prepare_residual(scratch.residual)
+        head_weight = getattr(weights, "head_weight", weights.tree.lm_head.weight)
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
             from hyperflare_recipes.components.int8_projection import Int8Block32Projection, Int8Block32Weight
 
-            if isinstance(weights.tree.lm_head.weight, Int8Block32Weight):
-                self.lm_head = Int8Block32Projection(scratch.sample_hidden, weights.tree.lm_head.weight,
+            if isinstance(head_weight, Int8Block32Weight):
+                self.lm_head = Int8Block32Projection(scratch.sample_hidden, head_weight,
                     scratch.logits, session=session, name=f"{name}.lm_head")
             else:
-                self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
+                self.lm_head = UnquantizedProjection(scratch.sample_hidden, head_weight,
                     scratch.logits, session=session, name=f"{name}.lm_head")
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
-            self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
+            self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, head_weight,
                 scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, session=session,
                 coordinator=coordinator, name=f"{name}.lm_head")
-        self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, weights.tree.lm_head.weight,
+        self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, head_weight,
             vocabulary=248320, session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
         self.completion_recorder = None
