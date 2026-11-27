@@ -160,3 +160,29 @@ def test_resume_softcaps_runtime_projection():
     resume.softcap = 2
     resume()
     assert torch.equal(observed[0], torch.tensor([[2.]]))
+
+
+def test_gemma4_moe_functional_layout_excludes_dead_and_producer_buffers():
+    from hyperflare_recipes.recipes.gemma4.moe import PreparedMoE
+
+    moe = PreparedMoE.__new__(PreparedMoE)
+    for name in (
+        "router_input", "router_logits", "moe_input", "top_k_index", "top_k_weights",
+        "expert_counts", "expert_tile_starts", "expert_tile_counts", "pair_ranks",
+        "sorted_pair_ids", "tile_expert_ids", "intermediate", "routed_out",
+        "partial_out", "reduced_out", "num_valid_tokens",
+    ):
+        setattr(moe, name, torch.zeros((2, 2), dtype=torch.bfloat16))
+    for op_name in ("init_bins", "count_routes", "scan_experts", "scatter_routes", "stage1", "stage2"):
+        setattr(moe, op_name, SimpleNamespace(args=(moe.expert_counts, moe.moe_input)))
+    moe.router_proj = SimpleNamespace(functional=lambda *, session: None)
+    moe.reduce = SimpleNamespace(functional=lambda *, session: None)
+
+    moe.functional(session=None)
+    assert set(moe.layout) == {
+        "expert_counts", "expert_tile_starts", "expert_tile_counts", "pair_ranks",
+        "sorted_pair_ids", "tile_expert_ids", "intermediate", "routed_out",
+    }
+    for dead in ("router_input", "router_logits", "partial_out", "reduced_out", "moe_input", "top_k_index", "top_k_weights"):
+        assert dead not in moe.layout
+        assert getattr(moe, dead) is None

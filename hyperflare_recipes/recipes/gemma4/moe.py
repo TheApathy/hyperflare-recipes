@@ -498,11 +498,21 @@ class PreparedMoE:
             )
 
     def functional(self, *, session):
-        names = ("router_input", "router_logits", "moe_input", "top_k_index", "top_k_weights",
-                 "expert_counts", "expert_tile_starts", "expert_tile_counts", "pair_ranks",
-                 "sorted_pair_ids", "tile_expert_ids", "intermediate", "routed_out", "partial_out", "reduced_out")
-        self.layout = {name: (tuple(getattr(self, name).shape), getattr(self, name).dtype) for name in names}
-        slots = {id(getattr(self, name)): name for name in names}
+        clear_names = (
+            "router_input", "router_logits", "moe_input", "top_k_index", "top_k_weights",
+            "expert_counts", "expert_tile_starts", "expert_tile_counts", "pair_ranks",
+            "sorted_pair_ids", "tile_expert_ids", "intermediate", "routed_out",
+            "partial_out", "reduced_out",
+        )
+        # Only buffers written by Triton stages need per-call allocation; moe_input,
+        # top_k_index, and top_k_weights come directly from their producers, and
+        # router_input/router_logits/partial_out/reduced_out are unused at runtime.
+        scratch_names = (
+            "expert_counts", "expert_tile_starts", "expert_tile_counts", "pair_ranks",
+            "sorted_pair_ids", "tile_expert_ids", "intermediate", "routed_out",
+        )
+        self.layout = {name: (tuple(getattr(self, name).shape), getattr(self, name).dtype) for name in scratch_names}
+        slots = {id(getattr(self, name)): name for name in clear_names}
         slots[id(self.num_valid_tokens)] = "num_valid_tokens"
         for operation in (self.init_bins, self.count_routes, self.scan_experts, self.scatter_routes,
                           self.stage1, self.stage2):
@@ -512,15 +522,16 @@ class PreparedMoE:
             operation.args = tuple(None if i in indices else value for i, value in enumerate(operation.args))
         self.router_proj.functional(session=session)
         self.reduce.functional(session=session)
-        for name in (*names, "num_valid_tokens"):
+        for name in (*clear_names, "num_valid_tokens"):
             setattr(self, name, None)
         return self
 
     def __call__(self, residual, *, num_valid_tokens):
         from ignition.preparation.triton import launch_triton
 
-        scratch = {name: torch.zeros(shape, dtype=dtype, device=residual.device)
+        scratch = {name: torch.empty(shape, dtype=dtype, device=residual.device)
                    for name, (shape, dtype) in self.layout.items()}
+        scratch["routed_out"].zero_()
         scratch["num_valid_tokens"] = num_valid_tokens
         r_in = rms_norm_no_scale(residual, self.eps) * self.router_scale * self.root_scale
         logits = self.router_proj(r_in)
@@ -528,9 +539,9 @@ class PreparedMoE:
         weights, indices = torch.topk(probs, k=self.top_k, dim=-1)
         weights = weights / weights.sum(dim=-1, keepdim=True)
         weights = weights * self.per_expert_scale[indices]
-        scratch["top_k_index"].copy_(indices.reshape(-1).to(torch.int32))
-        scratch["top_k_weights"].copy_(weights.reshape(-1).to(torch.float32))
-        scratch["moe_input"].copy_(rms_norm(residual, self.pre_norm, self.eps))
+        scratch["top_k_index"] = indices.reshape(-1).to(torch.int32).contiguous()
+        scratch["top_k_weights"] = weights.reshape(-1).to(torch.float32).contiguous()
+        scratch["moe_input"] = rms_norm(residual, self.pre_norm, self.eps).contiguous()
         for operation in (self.init_bins, self.count_routes, self.scan_experts, self.scatter_routes,
                           self.stage1, self.stage2):
             args = list(operation.args)

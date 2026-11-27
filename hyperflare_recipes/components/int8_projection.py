@@ -15,6 +15,7 @@ from b12x.gemm.blockscaled._int8_tc_gemv import (
     Int8Block32LinearWeight,
     compile_int8_tc_gemv,
     dequantize_int8_block32,
+    effective_int8_tc_gemv_warps,
     quantize_int8_block32,
 )
 from ignition.preparation.persistent import persistent_empty
@@ -65,6 +66,14 @@ def int8_block32_lm_head(weight: torch.Tensor, *, rows_per_chunk: int = 8192) ->
     )
 
 
+def _select_n_per_cta(in_features: int, max_rows: int) -> int:
+    # Shapes whose K chunk count only divides <= 4 warps (e.g. Gemma 4 K=2816 ->
+    # 44 chunks -> 4 warps) benefit from 32 rows/CTA while keeping M=1..8 batch-invariant.
+    if max_rows <= 8 and effective_int8_tc_gemv_warps(in_features, 1, 8) <= 4:
+        return 32
+    return 16
+
+
 @torch.library.custom_op("flare::int8_block32_tc_gemv_out", mutates_args=("out",))
 def _int8_block32_tc_gemv_out(
     source: torch.Tensor,
@@ -77,6 +86,7 @@ def _int8_block32_tc_gemv_out(
     out_features = int(values.shape[0])
     in_features = int(values.shape[1])
     if source.is_cuda and 1 <= rows <= INT8_TC_GEMV_MAX_ROWS:
+        n_per_cta = _select_n_per_cta(in_features, int(max_rows))
         runner = compile_int8_tc_gemv(
             source.device.index or 0,
             out_features,
@@ -85,7 +95,7 @@ def _int8_block32_tc_gemv_out(
             int(max_rows),
             split_k=1,
             warps=8,
-            n_per_cta=16,
+            n_per_cta=n_per_cta,
         )
         runner(source, values, scales, out, None, None, torch.cuda.current_stream(source.device))
         return
@@ -170,7 +180,7 @@ class Int8Block32Projection:
                 self.max_rows,
                 split_k=1,
                 warps=8,
-                n_per_cta=16,
+                n_per_cta=_select_n_per_cta(weight.in_features, self.max_rows),
             )
 
     def __getstate__(self):
