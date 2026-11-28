@@ -338,9 +338,10 @@ class PreparedGDN:
 
         from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
 
+        deterministic = bool(getattr(session, "deterministic_output", False))
         self.output_encoding = None
         if (prepare_projections and mode == "prefill" and partitions is None
-                and not bool(getattr(session, "deterministic_output", False))
+                and not deterministic
                 and not sm103.is_sm103(self.device) and isinstance(projections["out_proj"], MXFP8LinearWeight)):
             self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
                                    else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
@@ -416,7 +417,12 @@ class PreparedGDN:
             conv_caps,
             invocation=short_conv.invocation_from_tensors(**conv_args),
         )
-        fused_convolution = mode == "decode" and records is not None and metadata.state_indices.shape[1] > 1
+        fused_convolution = (
+            mode == "decode"
+            and records is not None
+            and metadata.state_indices.shape[1] > 1
+            and not deterministic
+        )
         self.conv_binding = None
         if fused_convolution:
             self.conv_plan = None
@@ -485,7 +491,7 @@ class PreparedGDN:
                 output=recovery_output,
                 records=records, key_heads=self.key_heads, value_heads=self.value_heads,
                 convolution=conv_args if fused_convolution else None, buffers=gdn_buffers,
-                **norm_kwargs)
+                deterministic=deterministic, **norm_kwargs)
         elif mode == "decode":
             caps = gdn_decode.Caps(
                 device=self.device,
@@ -532,9 +538,10 @@ class PreparedGDN:
                 value_heads=self.value_heads,
                 checkpoint_export=checkpoint_export,
                 null_state_index=0,
+                intermediate_dtype=torch.float32 if deterministic else torch.bfloat16,
                 recurrence_policy=(
                     "sequential_k1"
-                    if getattr(session, "deterministic_output", False)
+                    if deterministic
                     else "auto"
                 ),
             )

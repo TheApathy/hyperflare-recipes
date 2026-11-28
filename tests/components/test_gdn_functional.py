@@ -590,6 +590,7 @@ def test_prepared_gdn_prefill_uses_auto_recurrence_policy(monkeypatch, checkpoin
     )
     assert len(captured) == 1
     assert captured[0].recurrence_policy == "auto"
+    assert captured[0].intermediate_dtype == torch.bfloat16
     assert captured[0].checkpoint_export is checkpoint_export
     assert captured[0].max_tokens == 64
     assert captured[0].key_heads == 16 and captured[0].value_heads == 48
@@ -602,6 +603,7 @@ def test_prepared_gdn_prefill_uses_auto_recurrence_policy(monkeypatch, checkpoin
     )
     assert len(captured) == 1
     assert captured[0].recurrence_policy == "sequential_k1"
+    assert captured[0].intermediate_dtype == torch.float32
     assert det_gdn.output_encoding is None
 
 
@@ -672,3 +674,123 @@ def test_unfused_prepared_gdn_layers_share_scratch_without_per_layer_allocation(
     assert qkv_ptrs != z_ptrs
     if not pack_ba:
         assert next(iter(qkv_ptrs)) == scratch.projected_qkvz.data_ptr()
+
+
+def test_deterministic_recovery_precomputes_inplace_and_disables_fused_conv(monkeypatch):
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    tokens, sequences, key_heads, value_heads = 2, 2, 1, 3
+    mixed = torch.empty((tokens, (2 * key_heads + value_heads) * 128), dtype=torch.bfloat16)
+    a = torch.empty((tokens, value_heads), dtype=torch.bfloat16)
+    b = torch.empty((tokens, value_heads), dtype=torch.bfloat16)
+    z = torch.empty((tokens, value_heads * 128), dtype=torch.bfloat16)
+    A_log = torch.zeros(value_heads)
+    dt_bias = torch.ones(value_heads)
+    norm_weight = torch.ones(128)
+    state = torch.empty((3, value_heads, 128, 128))
+    output = torch.empty((tokens, value_heads * 128), dtype=torch.bfloat16)
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        state_indices=torch.tensor([[1], [2]], dtype=torch.int64),
+        num_seqs=torch.tensor([2], dtype=torch.int32),
+        num_tokens=torch.tensor([2], dtype=torch.int32),
+    )
+
+    warmups = []
+    monkeypatch.setattr(gdn_recovery, "warmup_triton", lambda fn, *a, **kw: warmups.append((fn, kw)) or object())
+
+    # Deterministic in-place width=1 must still precompute via _prepare_inputs(EXACT_MATH=True).
+    rec = gdn_recovery.PreparedRecoveredRecurrence(
+        mixed_qkv=mixed, a=a, b=b, A_log=A_log, dt_bias=dt_bias, state=state,
+        metadata=meta, output=output, records=None, key_heads=key_heads,
+        value_heads=value_heads, z=z, norm_weight=norm_weight, norm_eps=1e-6,
+        deterministic=True,
+    )
+    assert rec.options["IN_PLACE"] is True
+    assert rec.options["PRECOMPUTED"] is True
+    assert rec.prepare_options["EXACT_MATH"] is True
+    assert rec.prepare_args is not None
+    assert [fn for fn, _ in warmups] == [gdn_recovery._prepare_inputs.fn, gdn_recovery._verify_gated.fn]
+
+    # Functional execution preserves local queries/beta/keys/decay scratch without records.
+    rec.functional()
+    assert rec.record_layout is None
+    assert rec.recovery_shapes == (
+        (sequences, key_heads, 1, 128),
+        (sequences, value_heads, 1),
+        (sequences, key_heads, 1, 128),
+        (sequences, value_heads, 1),
+    )
+    launches = []
+    monkeypatch.setattr(gdn_recovery, "launch_triton", lambda kernel, compiled, args, grid, **opts: launches.append((kernel, args, opts)))
+    out = rec(mixed, a, b, z=z)
+    assert tuple(out.shape) == tuple(output.shape)
+    assert [k for k, _, _ in launches] == [gdn_recovery._prepare_inputs, gdn_recovery._verify_gated]
+    prep_args, verify_args = launches[0][1], launches[1][1]
+    assert verify_args[11] is prep_args[9]  # keys
+    assert verify_args[12] is prep_args[10]  # decay
+    assert verify_args[13] is prep_args[8]  # queries
+    assert verify_args[14] is prep_args[11]  # beta
+
+    # Deterministic mode fails closed if fused convolution is requested.
+    with pytest.raises(ValueError, match="deterministic GDN recovery does not fuse convolution"):
+        gdn_recovery.PreparedRecoveredRecurrence(
+            mixed_qkv=mixed, a=a, b=b, A_log=A_log, dt_bias=dt_bias, state=state,
+            metadata=meta, output=output, records=None, key_heads=key_heads,
+            value_heads=value_heads, convolution={}, deterministic=True,
+        )
+
+    # PreparedGDN decode with records disables fused_convolution and forwards deterministic=True.
+    _patch_prepared_gdn_cpu(monkeypatch)
+    rec_calls = []
+    monkeypatch.setattr(
+        gated_delta,
+        "PreparedRecoveredRecurrence",
+        lambda *args, **kw: rec_calls.append(kw) or SimpleNamespace(),
+    )
+    fake_device = torch.device("meta")
+    module = _fake_gdn_module(hidden_size=128)
+    source = torch.empty((12, 128), dtype=torch.bfloat16, device=fake_device)
+    scratch = gated_delta.GDNScratch.allocate(12, fake_device, hidden_size=128)
+    gdn_state = gated_delta.GDNState.allocate(4, fake_device, speculative_tokens=5)
+    dm = DeltaMetadata.allocate(2, torch.device("cpu"), verification_columns=6)
+    dm = SimpleNamespace(
+        query_start_loc=dm.query_start_loc,
+        convolution_slots=dm.convolution_slots,
+        fresh=dm.fresh,
+        accepted_tokens=dm.accepted_tokens,
+        state_indices=dm.state_indices,
+        initial_state_indices=dm.initial_state_indices,
+        final_state_indices=dm.final_state_indices,
+        checkpoint_state_indices=dm.checkpoint_state_indices,
+        checkpoint_offsets=dm.checkpoint_offsets,
+        num_seqs=dm.num_seqs,
+        num_tokens=dm.num_tokens,
+    )
+    records = gdn_recovery.GDNRecords(
+        delta=torch.empty((2, 48, 6, 128), device=fake_device),
+        keys=torch.empty((2, 16, 6, 128), device=fake_device),
+        decay=torch.empty((2, 48, 6), device=fake_device),
+    )
+    projections = {
+        "in_proj_qkvz": torch.empty((16384, 128), dtype=torch.bfloat16, device=fake_device),
+        "in_proj_ba": torch.empty((96, 128), dtype=torch.bfloat16, device=fake_device),
+        "out_proj": torch.empty((128, 6144), dtype=torch.bfloat16, device=fake_device),
+    }
+
+    class _FakeCudaDevice:
+        type = "cuda"
+
+        def __eq__(self, other):
+            return other == fake_device or isinstance(other, _FakeCudaDevice)
+
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: _FakeCudaDevice()))
+    det_decode = gated_delta.PreparedGDN(
+        module, projections, source, scratch, gdn_state, dm,
+        mode="decode", session=SimpleNamespace(deterministic_output=True),
+        name="gdn.spec", records=records,
+    )
+    assert len(rec_calls) == 1
+    assert rec_calls[0]["deterministic"] is True
+    assert rec_calls[0]["convolution"] is None
+    assert det_decode.conv_plan is not None

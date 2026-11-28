@@ -52,7 +52,8 @@ _CONV_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 def _prepare_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs, Queries, Keys, Decay, Beta,
                     mixed_stride, a_stride, b_stride, slot_stride,
                     KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
-                    WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, GROUP: tl.constexpr):
+                    WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, GROUP: tl.constexpr,
+                    EXACT_MATH: tl.constexpr = False):
     position, request_key = tl.program_id(0), tl.program_id(1)
     request = request_key // KEY_HEADS
     key_head = request_key % KEY_HEADS
@@ -65,20 +66,33 @@ def _prepare_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs, Queries, 
             keys = tl.arange(0, 128)
             q = tl.load(Mixed + token * mixed_stride + key_head * 128 + keys).to(tl.float32)
             k = tl.load(Mixed + token * mixed_stride + (KEY_HEADS + key_head) * 128 + keys).to(tl.float32)
-            q = q * tl.rsqrt(tl.sum(q * q, 0) + 1.0e-6) * SCALE
-            k = k * tl.rsqrt(tl.sum(k * k, 0) + 1.0e-6)
+            q_var = tl.sum(q * q, 0) + 1.0e-6
+            k_var = tl.sum(k * k, 0) + 1.0e-6
+            if EXACT_MATH:
+                q = q * libdevice.rsqrt(q_var) * SCALE
+                k = k * libdevice.rsqrt(k_var)
+            else:
+                q = q * tl.rsqrt(q_var) * SCALE
+                k = k * tl.rsqrt(k_var)
             tl.store(Queries + (request_key * WINDOW + position) * 128 + keys, q)
             tl.store(Keys + (request_key * RECORD_WIDTH + position) * 128 + keys, k)
             groups = tl.arange(0, GROUP)
             head = key_head * (VALUE_HEADS // KEY_HEADS) + groups
             live = groups < VALUE_HEADS // KEY_HEADS
-            a_scale = tl.exp(tl.load(ALog + head, live, other=0).to(tl.float32))
+            a_log = tl.load(ALog + head, live, other=0).to(tl.float32)
             bias = tl.load(DtBias + head, live, other=0).to(tl.float32)
             a = tl.load(A + token * a_stride + head, live, other=0).to(tl.float32) + bias
-            softplus = tl.where(a <= 20.0, libdevice.log1p(tl.exp(a)), a)
-            decay = tl.exp(-a_scale * softplus)
             gate = tl.load(B + token * b_stride + head, live, other=0).to(tl.float32)
-            beta = (1.0 / (1.0 + tl.exp(-gate))).to(tl.bfloat16)
+            if EXACT_MATH:
+                a_scale = libdevice.exp(a_log)
+                softplus = tl.where(a <= 20.0, libdevice.log1p(libdevice.exp(a)), a)
+                decay = libdevice.exp(-a_scale * softplus)
+                beta = (1.0 / (1.0 + libdevice.exp(-gate))).to(tl.bfloat16)
+            else:
+                a_scale = tl.exp(a_log)
+                softplus = tl.where(a <= 20.0, libdevice.log1p(tl.exp(a)), a)
+                decay = tl.exp(-a_scale * softplus)
+                beta = (1.0 / (1.0 + tl.exp(-gate))).to(tl.bfloat16)
             tl.store(Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position, decay, live)
             tl.store(Beta + (request * VALUE_HEADS + head) * WINDOW + position, beta, live)
 
@@ -411,7 +425,8 @@ class PreparedRecoveredRecurrence:
                  z=None, norm_weight=None, norm_eps: float | None = None,
                  norm_activation: str = "sigmoid", round_normalized: bool = True,
                  z_scale: float | torch.Tensor | None = None,
-                 fp8_input_scale: float | torch.Tensor | None = None):
+                 fp8_input_scale: float | torch.Tensor | None = None,
+                 deterministic: bool = False):
         sequences = metadata.query_start_loc.numel() - 1
         width = metadata.state_indices.shape[1]
         record_width = width if records is None else records.delta.shape[2]
@@ -479,17 +494,33 @@ class PreparedRecoveredRecurrence:
                 fp8_scale = persistent_copy(torch.tensor([float(fp8_input_scale)], dtype=torch.float32, device=state.device))
                 record_numeric_tensor(fp8_scale)
         slots = metadata.state_indices[:, 0]
-        # In place, the record operands are never stored through; the state stands in for them.
-        delta, keys, decay = (state, state, state) if records is None else (records.delta, records.keys, records.decay)
-        precomputed = records is not None and width > 1
-        if convolution is not None and not precomputed:
+        deterministic = bool(deterministic)
+        if convolution is not None and deterministic:
+            raise ValueError("deterministic GDN recovery does not fuse convolution")
+        multi_token_records = records is not None and width > 1
+        if convolution is not None and not multi_token_records:
             raise ValueError("fused GDN convolution requires multi-token verification records")
+        # Deterministic mode always prepares Q/K/decay/beta via the fixed single-warp
+        # _prepare_inputs kernel so width=1 in-place rounds and width>1 verification
+        # rounds execute identical reduction trees and IEEE math.
+        precomputed = multi_token_records or deterministic
         from ignition.preparation.scratch import bind_scratch
 
-        prepared = bind_scratch(dict(queries=((sequences, key_heads, width, 128), torch.float32),
-            beta=((sequences, value_heads, width), torch.bfloat16)), device=state.device,
-            workspace=buffers) if precomputed else {}
+        scratch_specs = {}
+        if precomputed:
+            scratch_specs["queries"] = ((sequences, key_heads, width, 128), torch.float32)
+            scratch_specs["beta"] = ((sequences, value_heads, width), torch.bfloat16)
+            if records is None:
+                scratch_specs["keys"] = ((sequences, key_heads, record_width, 128), torch.float32)
+                scratch_specs["decay"] = ((sequences, value_heads, record_width), torch.float32)
+        prepared = bind_scratch(scratch_specs, device=state.device, workspace=buffers) if precomputed else {}
         queries, beta = (prepared["queries"], prepared["beta"]) if precomputed else (state, state)
+        # In place, delta is never stored through; the state stands in for it.
+        if records is None:
+            delta = state
+            keys, decay = (prepared["keys"], prepared["decay"]) if precomputed else (state, state)
+        else:
+            delta, keys, decay = records.delta, records.keys, records.decay
         self.prepare_args = None
         self.fused_convolution = convolution is not None
         self.fused_norm = fused_norm
@@ -502,6 +533,8 @@ class PreparedRecoveredRecurrence:
             self.prepare_options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads,
                                     "SCALE": 1.0 / math.sqrt(128), "WINDOW": width, "RECORD_WIDTH": record_width,
                                     "GROUP": triton.next_power_of_2(value_heads // key_heads)}
+            if deterministic:
+                self.prepare_options["EXACT_MATH"] = True
             self.prepare_grid = (width, sequences * key_heads, 1)
             if convolution is not None:
                 projected, weight, history = (convolution[name] for name in ("x", "conv_weight", "conv_state"))
@@ -591,7 +624,13 @@ class PreparedRecoveredRecurrence:
             (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype) for tensor in (delta, keys, decay)))
         self.output_shape = tuple(output.shape)
         self.output_dtype = output.dtype
-        self.recovery_shapes = (tuple(queries.shape), tuple(beta.shape)) if self.prepare_args is not None else None
+        if self.prepare_args is not None:
+            if self.record_layout is None:
+                self.recovery_shapes = (tuple(queries.shape), tuple(beta.shape), tuple(keys.shape), tuple(decay.shape))
+            else:
+                self.recovery_shapes = (tuple(queries.shape), tuple(beta.shape))
+        else:
+            self.recovery_shapes = None
         self.state_strides = (state_stride, slot_stride)
         self.convolution_operands = self.prepare_args[17:] if self.fused_convolution else None
         if dynamic_metadata and self.convolution_operands is not None:
@@ -643,6 +682,9 @@ class PreparedRecoveredRecurrence:
             if self.recovery_shapes is not None:
                 queries = torch.empty(self.recovery_shapes[0], dtype=torch.float32, device=state.device)
                 beta = torch.empty(self.recovery_shapes[1], dtype=torch.bfloat16, device=state.device)
+                if self.record_layout is None:
+                    keys = torch.empty(self.recovery_shapes[2], dtype=torch.float32, device=state.device)
+                    decay = torch.empty(self.recovery_shapes[3], dtype=torch.float32, device=state.device)
                 prepare_args = (mixed_qkv, a, b, A_log, dt_bias, starts, slots, num_seqs,
                                 queries, keys, decay, beta, mixed_qkv.stride(0), a.stride(0),
                                 b.stride(0), self.state_strides[1])

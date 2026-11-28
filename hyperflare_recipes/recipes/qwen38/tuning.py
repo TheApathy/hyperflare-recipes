@@ -25,7 +25,11 @@ def preparation_session(*, device, checkpoint, namespace=None, coordinator=None,
             "bf16_projection": "all eligible b12x backends and rows_per_tile configurations",
             "mxfp8_projection": "BF16 or quantized activations with eligible b12x projection configurations",
             "qsa": "fixed attention_splits=16; eligible direct-KV warp configurations",
-            "gdn_prefill": "auto recurrence policy; sequential and chunk_parallel algorithms, k_split, v_split, stages, segment_tokens, and window_tiles remain tunable",
+            "gdn_prefill": (
+                "FP32 sequential_k1 recurrence (bit-exact with decode)"
+                if deterministic_output
+                else "auto recurrence policy; sequential and chunk_parallel algorithms, k_split, v_split, stages, segment_tokens, and window_tiles remain tunable"
+            ),
             "operator_scratch": "one arena sized to the complete candidate envelope",
         },
     )
