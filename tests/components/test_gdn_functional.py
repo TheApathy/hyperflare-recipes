@@ -595,13 +595,14 @@ def test_prepared_gdn_prefill_uses_auto_recurrence_policy(monkeypatch, checkpoin
     assert captured[0].key_heads == 16 and captured[0].value_heads == 48
 
     captured.clear()
-    gated_delta.PreparedGDN(
+    det_gdn = gated_delta.PreparedGDN(
         module, projections, source, scratch, state, metadata,
         mode="prefill", session=SimpleNamespace(deterministic_output=True),
         name="gdn.prefill", checkpoint_export=checkpoint_export,
     )
     assert len(captured) == 1
     assert captured[0].recurrence_policy == "sequential_k1"
+    assert det_gdn.output_encoding is None
 
 
 @pytest.mark.parametrize("pack_ba", [False, True])

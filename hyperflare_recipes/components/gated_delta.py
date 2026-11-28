@@ -340,6 +340,7 @@ class PreparedGDN:
 
         self.output_encoding = None
         if (prepare_projections and mode == "prefill" and partitions is None
+                and not bool(getattr(session, "deterministic_output", False))
                 and not sm103.is_sm103(self.device) and isinstance(projections["out_proj"], MXFP8LinearWeight)):
             self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
                                    else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
