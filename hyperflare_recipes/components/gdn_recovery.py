@@ -532,9 +532,8 @@ class PreparedRecoveredRecurrence:
                                  a.stride(0), b.stride(0), metadata.state_indices.stride(0))
             self.prepare_options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads,
                                     "SCALE": 1.0 / math.sqrt(128), "WINDOW": width, "RECORD_WIDTH": record_width,
-                                    "GROUP": triton.next_power_of_2(value_heads // key_heads)}
-            if deterministic:
-                self.prepare_options["EXACT_MATH"] = True
+                                    "GROUP": triton.next_power_of_2(value_heads // key_heads),
+                                    "EXACT_MATH": deterministic}
             self.prepare_grid = (width, sequences * key_heads, 1)
             if convolution is not None:
                 projected, weight, history = (convolution[name] for name in ("x", "conv_weight", "conv_state"))
@@ -554,6 +553,7 @@ class PreparedRecoveredRecurrence:
                 self.prepare_args += (projected, weight, history, convolution["state_slot_ids"],
                     convolution["state_is_fresh"], convolution["num_accepted_tokens"], convolution["num_tokens"])
                 self.prepare_options.pop("GROUP")
+                self.prepare_options.pop("EXACT_MATH")
                 self.prepare_options.update(INPUT_STRIDE=projected.stride(0), STATE_STRIDE=history.stride(0),
                     STATE_CHANNEL_STRIDE=history.stride(1), STATE_POSITION_STRIDE=history.stride(2),
                     STATE_COLUMNS=history.shape[2], MAX_SEQS=sequences, MAX_TOKENS=projected.shape[0],

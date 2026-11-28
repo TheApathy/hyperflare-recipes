@@ -187,11 +187,13 @@ def test_compilation_sees_every_recovery_store():
             "NumSeqs", "Output", "Delta", "Keys", "Decay", "Queries", "Beta"), {**geometry, "SCALE": 0.1, "mixed_stride": 1,
             "a_stride": 1, "b_stride": 1, "state_stride": 1, "slot_stride": 1, "IN_PLACE": in_place, "PRECOMPUTED": precomputed})
         assert verify == stores
-    prepare = mutated(gdn_recovery._prepare_inputs,
-        ("Mixed", "A", "B", "ALog", "DtBias", "Starts", "Slots", "NumSeqs", "Queries", "Keys", "Decay", "Beta"),
-        {"KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "WINDOW": 8, "RECORD_WIDTH": 8,
-         "GROUP": 4, "SCALE": 0.1, "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "slot_stride": 1})
-    assert prepare == {"Queries", "Keys", "Decay", "Beta"}
+    for exact_math in (False, True):
+        prepare = mutated(gdn_recovery._prepare_inputs,
+            ("Mixed", "A", "B", "ALog", "DtBias", "Starts", "Slots", "NumSeqs", "Queries", "Keys", "Decay", "Beta"),
+            {"KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "WINDOW": 8, "RECORD_WIDTH": 8,
+             "GROUP": 4, "SCALE": 0.1, "mixed_stride": 1, "a_stride": 1, "b_stride": 1, "slot_stride": 1,
+             "EXACT_MATH": exact_math})
+        assert prepare == {"Queries", "Keys", "Decay", "Beta"}
     commit = mutated(gdn_recovery._commit, ("State", "LayerOffsets", "Delta", "KeyRecords", "Decay", "Slots",
         "Counts", "NumSeqs"), {**geometry, "ROWS_CAPACITY": 3, "state_stride": 1, "slot_stride": 1, "STATE_ALIGNMENT": 1})
     # The analysis may conservatively report every operand; it must include the state backing.
