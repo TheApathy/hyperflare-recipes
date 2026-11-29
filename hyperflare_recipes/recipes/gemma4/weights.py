@@ -76,6 +76,10 @@ class DraftWeightLoader(DirectWeightLoader):
         self.shard = shard
         super().__init__(manifest, device, progress=progress, progress_label="Load draft weights")
 
+    @property
+    def quantization(self):
+        return {}
+
     def _matrix(self, name: str, expected_shape: tuple[int, int], *, rows=None, columns=None) -> torch.Tensor:
         extent = (slice(*(rows or (None, None))), slice(*(columns or (None, None))))
         tensor = self.load_tensor(name, extent=extent)

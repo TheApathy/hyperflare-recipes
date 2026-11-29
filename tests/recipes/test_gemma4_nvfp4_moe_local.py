@@ -787,3 +787,13 @@ def test_cuda_nvfp4_moe_microbenchmark_and_parity(tokens):
     )
     assert cos > 0.9995, f"M={tokens}: cosine={cos:.6f}, rel_l2={rel_l2:.5f}, max_abs={max_abs:.4f}"
     assert rel_l2 < 1.5e-2, f"M={tokens}: rel_l2={rel_l2:.5f}, max_abs={max_abs:.4f}"
+
+
+def test_draft_weight_loader_allows_unquantized_bf16_draft():
+    from hyperflare_recipes.recipes.gemma4.weights import DraftWeightLoader
+
+    class _FakeManifest:
+        tensors = {}
+
+    loader = DraftWeightLoader(_FakeManifest(), "cpu", config=None, shard=TensorParallelShard(0, 1))
+    assert loader.quantization == {}
