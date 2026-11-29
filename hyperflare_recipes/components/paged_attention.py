@@ -165,12 +165,21 @@ class PreparedPagedAttention:
                 tail_pages_per_request=tail_pages,
                 deterministic_output=bool(getattr(session, "deterministic_output", False))))
         else:
+            deterministic = bool(getattr(session, "deterministic_output", False))
+            direct_deterministic = (
+                deterministic
+                and selected_blocks is None
+                and (mode == "decode" or (mode == "verify" and schedules is None))
+            )
             geometry = dict(device=q.device, q_dtype=q.dtype, kv_dtype=key.dtype,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
                 head_dim_vo=value.shape[3], page_size=key.shape[1], batch=pages.shape[0],
                 max_cache_page_count=pages.shape[1], window_left=window)
             if mode == "decode":
-                capacity = paged.decode_graph_capacity(**geometry)
+                capacity = paged.decode_graph_capacity(
+                    **geometry,
+                    force_split_kv=False if direct_deterministic else None,
+                )
             elif mode == "verify":
                 capacity = paged.verify_graph_capacity(**geometry, query_len=width)
             else:
@@ -195,6 +204,9 @@ class PreparedPagedAttention:
                 invocation["query_len"] = width
             if selected_blocks is not None and mode in ("decode", "verify"):
                 invocation["force_split_kv"] = True
+            elif direct_deterministic:
+                invocation["force_split_kv"] = False
+                invocation["disable_split_kv"] = True
             self.plan = paged.plan(caps, invocation=invocation)
             if schedules is not None and mode in ("verify", "extend"):
                 schedules.register(self, caps)
