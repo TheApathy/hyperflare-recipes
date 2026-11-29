@@ -797,3 +797,11 @@ def test_draft_weight_loader_allows_unquantized_bf16_draft():
 
     loader = DraftWeightLoader(_FakeManifest(), "cpu", config=None, shard=TensorParallelShard(0, 1))
     assert loader.quantization == {}
+
+
+def test_gemma4_sampling_defaults_allow_greedy_top_k_one():
+    ranges = RECIPE.sampling_defaults.ranges
+    assert ranges["top_k"].min == 1
+    assert ranges["top_k"].max == 64
+    assert ranges["temperature"].min <= 0.1
+    assert ranges["temperature"].max >= 1.0

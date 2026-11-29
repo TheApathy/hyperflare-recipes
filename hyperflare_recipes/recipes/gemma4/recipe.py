@@ -13,6 +13,7 @@ from ignition.declaration import (
     RankUsage,
     Recipe,
     SamplingDefaults,
+    SamplingRange,
 )
 from ignition.errors import UsageError
 from ignition.parameters import (
@@ -202,6 +203,12 @@ RECIPE = Recipe(
         presence_penalty=0.0,
         repetition_penalty=1.0,
         frequency_penalty=0.0,
+        ranges={
+            "temperature": SamplingRange(0.1, 1.5),
+            "top_p": SamplingRange(0.8, 1.0),
+            "top_k": SamplingRange(1, 64),
+            "presence_penalty": SamplingRange(0.0, 2.0),
+        },
     ),
     checkpoints=(
         Checkpoint(
