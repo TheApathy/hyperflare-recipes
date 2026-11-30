@@ -13,7 +13,7 @@ import triton.language as tl
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, warmup_triton
-from b12x.gemm.blockscaled._quantize import _scale_offset
+from b12x.gemm.blockscaled._quantize import _pack_e2m1x2, _scale_offset
 
 
 def _prepare_scale_tensor(scale, device, *, name, allow_unit_none=True):
@@ -113,6 +113,37 @@ def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, G
 
 
 @triton.jit
+def _gated_rms_norm_nvfp4(Hidden, Gate, Weight, Output, Live, gate_row_stride, GateScale, Values, ScaleMma, GlobalScale,
+                          EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr,
+                          ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
+                          NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr,
+                          HAS_GATE_SCALE: tl.constexpr = False):
+    offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, GateScale, EPS, HEADS,
+        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD,
+        HAS_GATE_SCALE)
+    if Output is not None:
+        tl.store(Output + offset, value, mask=mask)
+    groups: tl.constexpr = HEADS * DIM // 16
+    local_groups: tl.constexpr = HEAD_BLOCK * DIM // 16
+    x_pairs = tl.reshape(value.to(tl.float32), (local_groups, 8, 2))
+    x_lo, x_hi = tl.split(x_pairs)
+    amax = tl.max(tl.maximum(tl.abs(x_lo), tl.abs(x_hi)), 1)
+    g = tl.load(GlobalScale)
+    sf = (amax * (1.0 / 6.0) * g).to(tl.float8e4nv)
+    effective_scale = sf.to(tl.float32) * tl.div_rn(1.0, g)
+    inv = tl.where(effective_scale == 0.0, 0.0, tl.div_rn(1.0, effective_scale))
+    packed = _pack_e2m1x2(x_lo * inv[:, None], x_hi * inv[:, None])
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)[:, None]
+    pair_col = tl.arange(0, DIM // 2)[None, :]
+    out_off = row * (HEADS * (DIM // 2)) + head * (DIM // 2) + pair_col
+    tl.store(Values + out_off, tl.reshape(packed, (HEAD_BLOCK, DIM // 2)), mask=head < HEADS)
+    group = tl.program_id(1) * local_groups + tl.arange(0, local_groups)
+    sf_byte = sf.to(tl.uint8, bitcast=True)
+    tl.store(ScaleMma + _scale_offset(tl.program_id(0), group, groups), sf_byte, group < groups)
+
+
+@triton.jit
 def _gated_rms_norm_tensor_fp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, GateScale,
                                Fp8Output, Fp8Scale,
                                EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr,
@@ -174,15 +205,17 @@ class PreparedGatedRMSNorm:
 
     def __init__(self, hidden, gate, weight, output, live, *, eps, round_normalized=False, activation="sigmoid",
                  norm_before_gate=True, session=None, name=None, encoded=None, z_scale=None,
-                 fp8_output=None, fp8_input_scale=None):
+                 fp8_output=None, fp8_input_scale=None, encoded_nvfp4=None, nvfp4_global_scale=None):
         rows, heads, dim = hidden.shape
         gate_rows_contiguous = gate.stride()[1:] == (dim, 1)
         if (fp8_output is None) != (fp8_input_scale is None):
             raise ValueError("Tensor-FP8 gated RMS norm requires both fp8_output and fp8_input_scale")
-        if encoded is not None and fp8_output is not None:
-            raise ValueError("gated RMS norm cannot combine MXFP8 encoded and Tensor-FP8 fp8_output destinations")
-        if output is None and encoded is None and fp8_output is None:
-            raise ValueError("gated RMS norm requires a BF16 output or an encoded/FP8 destination")
+        if (encoded_nvfp4 is None) != (nvfp4_global_scale is None):
+            raise ValueError("NVFP4 gated RMS norm requires both encoded_nvfp4 and nvfp4_global_scale")
+        if sum(x is not None for x in (encoded, fp8_output, encoded_nvfp4)) > 1:
+            raise ValueError("gated RMS norm accepts at most one encoded/FP8/NVFP4 destination")
+        if output is None and encoded is None and fp8_output is None and encoded_nvfp4 is None:
+            raise ValueError("gated RMS norm requires a BF16 output or an encoded/FP8/NVFP4 destination")
         outputs = () if output is None else (output,)
         if (gate.shape != hidden.shape or any(t.shape != hidden.shape for t in outputs)
                 or weight.shape not in ((dim,), (heads, dim))
@@ -195,6 +228,8 @@ class PreparedGatedRMSNorm:
         gate_scale = _prepare_scale_tensor(z_scale, hidden.device, name="z_scale")
         fp8_scale = _prepare_scale_tensor(fp8_input_scale, hidden.device, name="fp8_input_scale",
                                           allow_unit_none=False)
+        nvfp4_scale = _prepare_scale_tensor(nvfp4_global_scale, hidden.device, name="nvfp4_global_scale",
+                                            allow_unit_none=False)
         if session is not None and gate_scale is not None:
             raise ValueError("prepared session gated RMS norm does not support non-unit z_scale")
         if fp8_output is not None:
@@ -225,6 +260,19 @@ class PreparedGatedRMSNorm:
             self.kernel = _gated_rms_norm_mxfp8
             self.args += (encoded.values, encoded.scale_rows.view(torch.uint8),
                           mxfp8.dense_scale_storage(encoded.scale_mma))
+        elif encoded_nvfp4 is not None:
+            from .rms_norm import NVFP4Encoded, nvfp4_scale_storage_size
+
+            if (session is not None or dim % 16 or rows % 128 or (heads * dim) % 64
+                    or not isinstance(encoded_nvfp4, NVFP4Encoded)):
+                raise ValueError("NVFP4 gated norm requires prepared NVFP4Encoded rows and 128-row/64-col alignment")
+            enc_vals, enc_scales, _ = encoded_nvfp4
+            if (enc_vals.shape != (rows, heads * dim // 2)
+                    or enc_scales.shape != (nvfp4_scale_storage_size(rows, heads * dim),)
+                    or enc_vals.device != hidden.device):
+                raise ValueError("NVFP4 gated norm destination shapes/device mismatch")
+            self.kernel = _gated_rms_norm_nvfp4
+            self.args += (enc_vals, enc_scales, nvfp4_scale)
         elif fp8_output is not None:
             self.kernel = _gated_rms_norm_tensor_fp8
             self.args += (fp8_output, fp8_scale)
@@ -246,6 +294,9 @@ class PreparedGatedRMSNorm:
         self.output_shape = tuple(hidden.shape)
         self.output_dtype = hidden.dtype
         self.encoded = self.kernel is _gated_rms_norm_mxfp8
+        self.encoded_nvfp4_mode = self.kernel is _gated_rms_norm_nvfp4
+        if self.encoded_nvfp4_mode:
+            self.nvfp4_global_scale = self.args[9]
         if self.kernel is _gated_rms_norm_tensor_fp8:
             self.writes_output = bool(self.options["WRITE_BF16"])
             self.fp8_output_shape = tuple(self.args[7].shape)
@@ -257,7 +308,7 @@ class PreparedGatedRMSNorm:
         self.args = None
         return self
 
-    def __call__(self, hidden=None, gate=None, *, encoded_bases=None, live=None):
+    def __call__(self, hidden=None, gate=None, *, encoded_bases=None, encoded_nvfp4=None, live=None):
         args = self.args
         output = None
         fp8_output = None
@@ -280,6 +331,11 @@ class PreparedGatedRMSNorm:
                     if encoded_bases is None:
                         raise ValueError("functional encoded gated norm requires destination bases")
                     args += tuple(encoded_bases)
+                elif getattr(self, "encoded_nvfp4_mode", False):
+                    if encoded_nvfp4 is None:
+                        raise ValueError("functional NVFP4 gated norm requires destination NVFP4Encoded")
+                    enc_vals, enc_scales, _ = encoded_nvfp4
+                    args += (enc_vals, enc_scales, self.nvfp4_global_scale)
         if self.plan is None:
             launch_triton(self.kernel, self.compiled, args, self.grid, **self.options)
         else:

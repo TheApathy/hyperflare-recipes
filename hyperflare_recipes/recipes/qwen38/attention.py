@@ -15,7 +15,7 @@ from b12x.attention import qsa
 from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.head_gate import PreparedHeadGate
+from hyperflare_recipes.components.head_gate import PreparedHeadGate, PreparedHeadGateNVFP4
 from hyperflare_recipes.components.head_norm_rope import qk_head_norm_rope_kv_write
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
@@ -218,7 +218,7 @@ class PreparedAttention:
                  projection_workspace: ScratchArena | torch.Tensor | None = None,
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
-                 coordinator=None) -> None:
+                 coordinator=None, preencoded_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
         self.cache_only = cache_only
         self.module, self.scratch, self.state = module, scratch, state
@@ -272,7 +272,7 @@ class PreparedAttention:
                 return None
             total_bytes = int(torch.cuda.get_device_properties(source.device).total_memory)
             if total_bytes >= (96 << 30):
-                cap = 2048 << 20
+                cap = 1024 << 20
             elif total_bytes >= (48 << 30):
                 cap = 512 << 20
             else:
@@ -299,29 +299,109 @@ class PreparedAttention:
         if rotary.cos.shape[0] < context:
             raise ValueError("rotary table capacity must cover the admitted context")
         self.projections = {}
-        def projection(source, weight, output, key):
+        def projection(source, weight, output, key, *, encoded_nvfp4=None):
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(source, weight, output, session=session, name=f"{name}.{key}")
             return QuantizedProjection(source, weight, output, session=session,
-                                       name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace)
+                                       name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace,
+                                       encoded_nvfp4=encoded_nvfp4)
 
         self.deinterleaved_qg = "qgkv_proj" in weights
         qkv_weight = weights["qgkv_proj"] if self.deinterleaved_qg else weights["qkv_proj"]
-        self.projections["qkv_proj"] = projection(source, qkv_weight, scratch.projected_qkv, "qkv_proj")
+        self._input_nvfp4_alphas: dict[str, torch.Tensor] = {}
+
+        def _maybe_input_nvfp4(weight, key: str):
+            if preencoded_nvfp4 is None:
+                return None
+            from b12x.gemm.blockscaled._linear import NVFP4LinearWeight
+            from hyperflare_recipes.components.rms_norm import NVFP4Encoded
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            if (
+                isinstance(weight, NVFP4LinearWeight)
+                and weight.activation_global_scale is not None
+                and abs(float(weight.activation_global_scale.item()) - 2.0) < 1e-6
+                and weight.in_features == weight.padded_in_features == source.shape[1]
+                and weight.in_features % 128 == 0
+                and weight.out_features % 16 == 0
+                and self.tokens >= 1024
+                and self.tokens % 128 == 0
+            ):
+                val_buf, sc_buf = preencoded_nvfp4
+                alpha_val = persistent_copy(
+                    (1.0 / (weight.activation_global_scale * weight.global_scale)).reshape(1).contiguous()
+                )
+                record_numeric_tensor(alpha_val)
+                self._input_nvfp4_alphas[key] = alpha_val
+                return NVFP4Encoded(val_buf, sc_buf, alpha_val)
+            return None
+
+        self.projections["qkv_proj"] = projection(
+            source, qkv_weight, scratch.projected_qkv, "qkv_proj",
+            encoded_nvfp4=_maybe_input_nvfp4(qkv_weight, "qkv_proj"),
+        )
         self.projections["indexer.index_qk_proj"] = projection(
-            source, weights["indexer.index_qk_proj"], scratch.projected_index, "indexer.index_qk_proj"
+            source, weights["indexer.index_qk_proj"], scratch.projected_index, "indexer.index_qk_proj",
+            encoded_nvfp4=_maybe_input_nvfp4(weights["indexer.index_qk_proj"], "indexer.index_qk_proj"),
         )
         self.output_gate = None
+        self.output_gate_nvfp4 = None
         if not cache_only:
-            self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
-            if self.deinterleaved_qg:
+            from b12x.gemm.blockscaled._linear import NVFP4LinearWeight
+            from hyperflare_recipes.components.rms_norm import NVFP4Encoded, nvfp4_scale_storage_size
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            o_w = weights["o_proj"]
+            use_nvfp4_gate = (
+                self.deinterleaved_qg
+                and not getattr(session, "deterministic_output", False)
+                and not sm103.is_sm103(source.device)
+                and isinstance(o_w, NVFP4LinearWeight)
+                and o_w.activation_global_scale is not None
+                and self.tokens >= 2048
+                and self.tokens % 128 == 0
+                and source.device.type == "cuda"
+                and torch.cuda.get_device_capability(source.device) in ((12, 0), (12, 1))
+                and o_w.in_features == o_w.padded_in_features
+                and o_w.in_features % 128 == 0
+                and o_w.out_features % 16 == 0
+            )
+            if use_nvfp4_gate:
                 q_half = self.q_heads * 256
-                self.output_gate = PreparedHeadGate(
-                    scratch.attended.view(self.tokens, q_half, 1),
-                    scratch.projected_qkv[:, q_half:2 * q_half],
-                    session=session,
-                    name=f"{name}.output_gate",
+                scale_bytes = nvfp4_scale_storage_size(self.tokens, q_half)
+                raw_u8 = scratch.gated.view(torch.uint8).reshape(-1)
+                val_bytes = self.tokens * (q_half // 2)
+                sc_start = ((val_bytes + 255) // 256) * 256
+                val_buf = raw_u8[:val_bytes].view(self.tokens, q_half // 2)
+                sc_buf = raw_u8[sc_start : sc_start + scale_bytes]
+                alpha_val = persistent_copy(
+                    (1.0 / (o_w.activation_global_scale * o_w.global_scale)).reshape(1).contiguous()
                 )
+                record_numeric_tensor(alpha_val)
+                enc_nvfp4 = NVFP4Encoded(val_buf, sc_buf, alpha_val)
+                self.projections["o_proj"] = projection(
+                    scratch.gated, o_w, scratch.output, "o_proj", encoded_nvfp4=enc_nvfp4
+                )
+                self.output_gate_nvfp4 = PreparedHeadGateNVFP4(
+                    scratch.attended.view(self.tokens, q_half),
+                    scratch.projected_qkv[:, q_half:2 * q_half],
+                    val_buf,
+                    sc_buf,
+                    o_w.activation_global_scale,
+                    alpha_val,
+                    session=session,
+                    name=f"{name}.output_gate_nvfp4",
+                )
+            else:
+                self.projections["o_proj"] = projection(scratch.gated, o_w, scratch.output, "o_proj")
+                if self.deinterleaved_qg:
+                    q_half = self.q_heads * 256
+                    self.output_gate = PreparedHeadGate(
+                        scratch.attended.view(self.tokens, q_half, 1),
+                        scratch.projected_qkv[:, q_half:2 * q_half],
+                        session=session,
+                        name=f"{name}.output_gate",
+                    )
         self.index_query = scratch.projected_index[:, :512].view(self.tokens, 4, 128)
         self.index_key = scratch.projected_index[:, 512:]
         self.binding_kwargs = {
@@ -538,14 +618,28 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=stage.query,
                 selected=stage.bindings["selected_positions"], block_table=stage.metadata.main_block_table,
                 requests=stage.metadata.request_ids, positions=stage.metadata.query_positions)
-        gated = self._apply_output_gate_runtime(attended, stage.gate)
-        output = self.projections["o_proj"](gated)
+        if self.output_gate_nvfp4 is not None:
+            enc = self.output_gate_nvfp4(attended.flatten(1), stage.gate)
+            output = self.projections["o_proj"](encoded_nvfp4=enc)
+        else:
+            gated = self._apply_output_gate_runtime(attended, stage.gate)
+            output = self.projections["o_proj"](gated)
         output.masked_fill_((stage.metadata.request_ids < 0)[:, None], 0)
         return output
 
-    def __call__(self, source: torch.Tensor, metadata) -> torch.Tensor | None:
+    def __call__(self, source: torch.Tensor, metadata, *, encoded_nvfp4=None) -> torch.Tensor | None:
         if not self.cache_only and self.sharded is not None and self.sharded.mode == "row":
             return self.post_gather_runtime(self.pre_gather_runtime(source, metadata))
+        from hyperflare_recipes.components.rms_norm import NVFP4Encoded
+
+        def _call_input_proj(key: str):
+            alpha_val = self._input_nvfp4_alphas.get(key)
+            if alpha_val is not None:
+                if encoded_nvfp4 is None:
+                    raise ValueError(f"QSA {key} requires pre-quantized NVFP4 source")
+                return self.projections[key](encoded_nvfp4=NVFP4Encoded(encoded_nvfp4[0], encoded_nvfp4[1], alpha_val))
+            return self.projections[key](source)
+
         pending_sharded = None
         if self.sharded is not None and self.sharded.overlap:
             if self.parallel_projections is not None:
@@ -554,15 +648,15 @@ class PreparedAttention:
                     parallel_projections=self.parallel_projections,
                 )
             else:
-                projected_index = self.projections["indexer.index_qk_proj"](source)
+                projected_index = _call_input_proj("indexer.index_qk_proj")
                 _, pending_sharded = self.sharded.start_group_selection(
                     source, projected_index, metadata, self.constants, self.workspace_bytes,
                 )
-                projected_qkv = self.projections["qkv_proj"](source)
+                projected_qkv = _call_input_proj("qkv_proj")
             projection_workspaces = None
         elif self.concurrent is None:
-            projected_index = self.projections["indexer.index_qk_proj"](source)
-            projected_qkv = self.projections["qkv_proj"](source)
+            projected_index = _call_input_proj("indexer.index_qk_proj")
+            projected_qkv = _call_input_proj("qkv_proj")
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
@@ -595,7 +689,11 @@ class PreparedAttention:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,
                 requests=metadata.request_ids, positions=metadata.query_positions)
-        gated = self._apply_output_gate_runtime(attended, gate)
-        output = self.projections["o_proj"](gated)
+        if self.output_gate_nvfp4 is not None:
+            enc = self.output_gate_nvfp4(attended.flatten(1), gate)
+            output = self.projections["o_proj"](encoded_nvfp4=enc)
+        else:
+            gated = self._apply_output_gate_runtime(attended, gate)
+            output = self.projections["o_proj"](gated)
         output.masked_fill_((metadata.request_ids < 0)[:, None], 0)
         return output

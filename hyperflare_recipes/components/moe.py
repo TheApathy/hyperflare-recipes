@@ -347,7 +347,8 @@ class PreparedRoutedExperts:
 
     def _finalize_functional(self):
         from b12x.moe.fused_moe._binding_ops import (
-            release_scale_templates, release_weight_views, scale_buffers, supports_prequant_mxfp8,
+            release_scale_templates, release_weight_views, scale_buffers,
+            supports_a4_init_shared, supports_prequant_mxfp8,
         )
 
         specs = self.plan.scratch_specs()
@@ -358,6 +359,13 @@ class PreparedRoutedExperts:
         self.scale_layouts = tuple((tuple(t.shape), t.stride(), t.dtype) for t in storage)
         self.accepts_prequant_mxfp8 = (
             not self.integrated_routing and supports_prequant_mxfp8(self.plan, self.output_layout[0][0])
+        )
+        self.accepts_a4_init_shared = (
+            not self.integrated_routing
+            and not getattr(self, "prequantized_input", False)
+            and not getattr(self, "grouped_output", False)
+            and bool(getattr(self, "precision", {}).get("a4_prefill"))
+            and supports_a4_init_shared(self.plan, self.output_layout[0][0])
         )
         release_weight_views(self.experts._impl)
         if self.experts.has_csf_blocks and self.preparation_arena is not None:
@@ -380,10 +388,11 @@ class PreparedRoutedExperts:
 
     def __call__(self, source=None, ids=None, weights=None, *, router_logits=None, selected_logits=None,
                  image_mask=None, num_valid_tokens=None, prequant_a_values=None, prequant_a_scales=None,
-                 a_scales=None):
+                 a_scales=None, shared_projected=None, shared_gate=None):
         if self.output is None:
             from b12x.moe.fused_moe._binding_ops import (
-                prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,
+                prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
+                prepared_moe_shared_out, prepared_routed_moe_out,
             )
 
             if source is None or ids is None or weights is None:
@@ -413,6 +422,10 @@ class PreparedRoutedExperts:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
                     scratch, self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None,
                     False, self.precision.get("a4_prefill"))
+            elif shared_projected is not None and shared_gate is not None:
+                prepared_moe_shared_out(source, weights, ids, shared_projected, shared_gate, output, scratch,
+                    self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None, False,
+                    self.precision.get("a4_prefill"))
             else:
                 prepared_moe_out(source, weights, ids, output, scratch, self.scale_inputs, storage,
                     self.plan.handle, True, None, None, None, None, None, False,

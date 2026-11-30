@@ -142,12 +142,40 @@ class QwenWeightLoader(DirectWeightLoader):
 
     def __init__(
         self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
-        language_model_only=False, **kwargs
+        language_model_only=False, nvfp4_dense=False, **kwargs
     ):
         super().__init__(*args, **kwargs)
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
         self.language_model_only = language_model_only
+        self.nvfp4_dense = bool(nvfp4_dense)
+
+    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, temporary=False):
+        if (
+            self.nvfp4_dense
+            and not temporary
+            and all(not p.startswith("model.visual.") for p in prefixes)
+            and all(self.linear_format(p) == "mxfp8" for p in prefixes)
+        ):
+            from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+            from hyperflare_recipes.components.linear import repack_mxfp8_to_nvfp4
+
+            temp_w = super().load_linear_group(
+                prefixes, row_ranges=row_ranges, column_range=column_range, temporary=True
+            )
+            if (
+                isinstance(temp_w, MXFP8LinearWeight)
+                and temp_w.in_features == temp_w.padded_in_features
+                and temp_w.in_features % 128 == 0
+                and temp_w.out_features % 16 == 0
+            ):
+                nv4 = repack_mxfp8_to_nvfp4(temp_w, cache=False)
+                del temp_w
+                return nv4
+            del temp_w
+        return super().load_linear_group(
+            prefixes, row_ranges=row_ranges, column_range=column_range, temporary=temporary
+        )
 
     def _selected_names(self):
         excluded = ("mtp", "ple_tables", "vision") if self.language_model_only else ("mtp", "ple_tables")

@@ -5,6 +5,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+from b12x.gemm.blockscaled._quantize import _pack_e2m1x2, _scale_offset
 from b12x.norm.hyperconnection import api as hyperconnection
 from b12x.preparation import PreparedCall
 
@@ -15,6 +16,7 @@ from ignition.preparation.triton import launch_triton, warmup_triton
 from ignition.preparation.tuning import benchmark_resource, declare
 
 _HEAD_GATE_FP8_CONFIG = triton.Config({}, num_warps=4)
+_HEAD_GATE_NVFP4_CONFIG = triton.Config({}, num_warps=4)
 
 
 def _prepare_fp8_scale(scale, device):
@@ -167,3 +169,97 @@ class PreparedHeadGateFP8:
         compiled = None if torch.compiler.is_compiling() else self.compiled
         launch_triton(_head_gate_fp8, compiled, args, self.grid, **self.options)
         return output
+
+
+@triton.autotune(configs=[_HEAD_GATE_NVFP4_CONFIG], key=[])
+@triton.jit(do_not_specialize_on_alignment=["gate_stride"])
+def _head_gate_nvfp4(
+    Values,
+    Gates,
+    OutValues,
+    OutScales,
+    GlobalScale,
+    gate_stride,
+    COLS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    col = blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = col < COLS
+    values = tl.load(Values + row * COLS + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    gates = tl.load(Gates + row * gate_stride + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    gate_sig = tl.sigmoid(gates).to(tl.bfloat16).to(tl.float32)
+    gated = (values * gate_sig).to(tl.bfloat16).to(tl.float32)
+
+    groups: tl.constexpr = COLS // 16
+    local_groups: tl.constexpr = BLOCK_C // 16
+    x_pairs = tl.reshape(gated, (local_groups, 8, 2))
+    x_lo, x_hi = tl.split(x_pairs)
+    amax = tl.max(tl.maximum(tl.abs(x_lo), tl.abs(x_hi)), 1)
+    g = tl.load(GlobalScale)
+    sf = (amax * (1.0 / 6.0) * g).to(tl.float8e4nv)
+    eff = sf.to(tl.float32) * tl.div_rn(1.0, g)
+    inv = tl.where(eff == 0.0, 0.0, tl.div_rn(1.0, eff))
+    packed = _pack_e2m1x2(x_lo * inv[:, None], x_hi * inv[:, None])
+
+    pair_col = blk * (BLOCK_C // 2) + tl.arange(0, BLOCK_C // 2)
+    tl.store(
+        OutValues + row * (COLS // 2) + pair_col,
+        tl.reshape(packed, (BLOCK_C // 2,)),
+        mask=pair_col < (COLS // 2),
+    )
+    group = blk * local_groups + tl.arange(0, local_groups)
+    sf_byte = sf.to(tl.uint8, bitcast=True)
+    tl.store(
+        OutScales + _scale_offset(tl.program_id(0), group, groups),
+        sf_byte,
+        mask=group < groups,
+    )
+
+
+class PreparedHeadGateNVFP4:
+    """Apply BF16 sigmoid head gating and emit swizzled NVFP4 activations in one launch."""
+
+    def __init__(self, values, gates, out_values, out_scales, global_scale, alpha, *, session=None, name=None):
+        del session, name
+        rows, cols = int(values.shape[0]), int(values.shape[1])
+        if cols % 16 != 0:
+            raise ValueError("NVFP4 head gate requires columns divisible by 16")
+        block_c = min(512, max(128, triton.next_power_of_2(cols)))
+        self.input_shape = (rows, cols)
+        self.val_shape = tuple(out_values.shape)
+        self.sc_shape = tuple(out_scales.shape)
+        self.device = values.device
+        self.global_scale = global_scale
+        self.alpha = alpha
+        self.gate_stride = int(gates.stride(0))
+        self.grid = (rows, triton.cdiv(cols, block_c), 1)
+        self.options = {"COLS": cols, "BLOCK_C": block_c}
+        args = (values, gates, out_values, out_scales, global_scale, self.gate_stride)
+        self.compiled = warmup_triton(
+            _head_gate_nvfp4.fn,
+            args,
+            self.grid,
+            num_warps=_HEAD_GATE_NVFP4_CONFIG.num_warps,
+            **self.options,
+        )
+
+    def functional(self, *, session=None):
+        del session
+        return self
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["compiled"] = None
+        return state
+
+    def __call__(self, values, gates):
+        from .rms_norm import NVFP4Encoded
+
+        out_values = torch.empty(self.val_shape, dtype=torch.uint8, device=values.device)
+        out_scales = torch.empty(self.sc_shape, dtype=torch.uint8, device=values.device)
+        args = (values, gates, out_values, out_scales, self.global_scale, int(gates.stride(0)))
+        compiled = None if torch.compiler.is_compiling() else self.compiled
+        launch_triton(_head_gate_nvfp4, compiled, args, self.grid, **self.options)
+        return NVFP4Encoded(out_values, out_scales, self.alpha)

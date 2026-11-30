@@ -11,6 +11,8 @@ import math
 from dataclasses import dataclass, fields
 
 import torch
+import triton
+import triton.language as tl
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.sequence import ple_embedding, short_conv
 from b12x.sequence.short_conv.api import _pipeline as short_conv_out
@@ -19,9 +21,142 @@ from safetensors import safe_open
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from ignition.progress import phase
+from ignition.preparation.triton import launch_triton, warmup_triton
 from .checkpoint_schema import PLE_PREFIX, TEXT_PREFIX
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
+
+_PLE_GATE_NORM_CONFIG = triton.Config({}, num_warps=8)
+
+
+@triton.autotune(configs=[_PLE_GATE_NORM_CONFIG], key=[])
+@triton.jit
+def _ple_gate_norm_kernel(
+    KeyRaw,
+    QueryRaw,
+    Value,
+    NormKeyW,
+    NormQueryW,
+    NormConvW,
+    Live,
+    GatedOut,
+    NormOut,
+    EPS_K: tl.constexpr,
+    EPS_Q: tl.constexpr,
+    EPS_C: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    stream = tl.program_id(1).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    row_s = tok * (S * H) + stream * H
+    w_off = stream * H + offs
+
+    is_live = tl.load(Live + tok).to(tl.int1)
+    if not is_live:
+        z = tl.zeros((BLOCK_H,), dtype=tl.bfloat16)
+        tl.store(GatedOut + row_s + offs, z, mask=mask, eviction_policy="evict_first")
+        tl.store(NormOut + row_s + offs, z, mask=mask, eviction_policy="evict_first")
+        return
+
+    k = tl.load(KeyRaw + row_s + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    q = tl.load(QueryRaw + row_s + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    wk = tl.load(NormKeyW + w_off, mask=mask, other=0.0).to(tl.float32)
+    wq = tl.load(NormQueryW + w_off, mask=mask, other=0.0).to(tl.float32)
+
+    k_inv = tl.rsqrt(tl.sum(k * k, axis=0) * (1.0 / H) + EPS_K)
+    q_inv = tl.rsqrt(tl.sum(q * q, axis=0) * (1.0 / H) + EPS_Q)
+    k_n = (k * k_inv * (1.0 + wk)).to(tl.bfloat16)
+    q_n = (q * q_inv * (1.0 + wq)).to(tl.bfloat16)
+
+    prod = (k_n.to(tl.float32) * q_n.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    dot = tl.sum(tl.where(mask, prod, 0.0), axis=0) * (1.0 / math.sqrt(H))
+    mag = tl.sqrt(tl.maximum(tl.abs(dot), 1.0e-6))
+    signed = tl.where(dot > 0.0, mag, tl.where(dot < 0.0, -mag, 0.0))
+    sig = tl.sigmoid(signed).to(tl.bfloat16).to(tl.float32)
+
+    v = tl.load(Value + tok * H + offs, mask=mask, other=0.0).to(tl.float32)
+    gated = (sig * v).to(tl.bfloat16)
+    tl.store(GatedOut + row_s + offs, gated, mask=mask, eviction_policy="evict_first")
+
+    g_f = gated.to(tl.float32)
+    g_inv = tl.rsqrt(tl.sum(g_f * g_f, axis=0) * (1.0 / H) + EPS_C)
+    wc = tl.load(NormConvW + w_off, mask=mask, other=0.0).to(tl.float32)
+    normed = (g_f * g_inv * (1.0 + wc)).to(tl.bfloat16)
+    tl.store(NormOut + row_s + offs, normed, mask=mask, eviction_policy="evict_first")
+
+
+class _PreparedPLEGateNorm:
+    """Fused PLE key/query RMSNorm, signed-sqrt dot gate, value scaling, and conv RMSNorm."""
+
+    def __init__(self, tokens: int, device: torch.device, module: torch.nn.Module):
+        self.tokens = int(tokens)
+        self.device = device
+        self.grid = (self.tokens, 4, 1)
+        self.options = {
+            "EPS_K": float(module.norm_key.eps),
+            "EPS_Q": float(module.norm_query.eps),
+            "EPS_C": float(module.norm_conv.eps),
+            "H": 2560,
+            "S": 4,
+            "BLOCK_H": 4096,
+        }
+        dummy_s = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=device)
+        dummy_v = torch.empty((self.tokens, 2560), dtype=torch.bfloat16, device=device)
+        dummy_l = torch.zeros((self.tokens,), dtype=torch.bool, device=device)
+        args = (
+            dummy_s,
+            dummy_s,
+            dummy_v,
+            module.norm_key.weight,
+            module.norm_query.weight,
+            module.norm_conv.weight,
+            dummy_l,
+            dummy_s,
+            dummy_s,
+        )
+        self.compiled = warmup_triton(
+            _ple_gate_norm_kernel.fn,
+            args,
+            self.grid,
+            num_warps=_PLE_GATE_NORM_CONFIG.num_warps,
+            **self.options,
+        )
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["compiled"] = None
+        return state
+
+    def __call__(
+        self,
+        key_raw: torch.Tensor,
+        query_raw: torch.Tensor,
+        value: torch.Tensor,
+        norm_key_w: torch.Tensor,
+        norm_query_w: torch.Tensor,
+        norm_conv_w: torch.Tensor,
+        live: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        gated = torch.empty_like(key_raw)
+        normalized = torch.empty_like(key_raw)
+        args = (
+            key_raw,
+            query_raw,
+            value,
+            norm_key_w,
+            norm_query_w,
+            norm_conv_w,
+            live.view(-1),
+            gated,
+            normalized,
+        )
+        compiled = None if torch.compiler.is_compiling() else self.compiled
+        launch_triton(_ple_gate_norm_kernel, compiled, args, self.grid, **self.options)
+        return gated, normalized
 
 PLE_LAYER_PREFIX = f"{TEXT_PREFIX}.layers.1.ple"
 TABLE_ROWS = 320001536
@@ -426,6 +561,11 @@ class PreparedPLE:
         self.sequence_rows = torch.arange(
             sequences, dtype=torch.int32, device=self.device
         ).view(1, -1)
+        self.fused_gate_norm = (
+            _PreparedPLEGateNorm(self.tokens, self.device, module)
+            if (self.tokens >= 512 and not getattr(session, "deterministic_output", False))
+            else None
+        )
 
     def _prepare_binding(self, plan, args, session, name, public_bind, *,
                          attribute, bind_plan=False, workspace=None):
@@ -469,13 +609,8 @@ class PreparedPLE:
 
     def __call__(self, source: torch.Tensor, metadata, partitions=None) -> torch.Tensor:
         embedding = self.embedding_lookup(source, metadata)
-        key = self.module.norm_key(self.key_projection(embedding)).view(self.tokens, 4, 2560)
+        key_raw = self.key_projection(embedding)
         value = self.value_projection(embedding)
-        query = self.module.norm_query(source.view(self.tokens, 10240)).view(self.tokens, 4, 2560)
-        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(2560)
-        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-        gated = (torch.sigmoid(gate) * value.unsqueeze(1)).flatten(1)
-        normalized = self.module.norm_conv(gated)
         token_rows = torch.arange(self.tokens, dtype=torch.int32, device=source.device).view(-1, 1)
         sequence_rows = torch.arange(metadata.query_start_loc.numel() - 1, dtype=torch.int32, device=source.device).view(1, -1)
         live = ((token_rows >= metadata.query_start_loc[:-1].view(1, -1))
@@ -483,8 +618,25 @@ class PreparedPLE:
             & (sequence_rows < metadata.num_seqs)
             & (metadata.convolution_slots.view(1, -1) >= 0)
             & (token_rows < metadata.num_tokens)).any(dim=1, keepdim=True)
-        gated = gated.masked_fill(~live, 0)
-        normalized = normalized.masked_fill(~live, 0)
+        if self.fused_gate_norm is not None:
+            gated, normalized = self.fused_gate_norm(
+                key_raw,
+                source.view(self.tokens, 10240),
+                value,
+                self.module.norm_key.weight,
+                self.module.norm_query.weight,
+                self.module.norm_conv.weight,
+                live,
+            )
+        else:
+            key = self.module.norm_key(key_raw).view(self.tokens, 4, 2560)
+            query = self.module.norm_query(source.view(self.tokens, 10240)).view(self.tokens, 4, 2560)
+            gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(2560)
+            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+            gated = (torch.sigmoid(gate) * value.unsqueeze(1)).flatten(1)
+            normalized = self.module.norm_conv(gated)
+            gated = gated.masked_fill(~live, 0)
+            normalized = normalized.masked_fill(~live, 0)
         if partitions is None:
             convolved = torch.empty_like(normalized)
             gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=source.device)

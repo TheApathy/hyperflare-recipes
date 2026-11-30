@@ -213,6 +213,7 @@ class PreparedGDN:
         partitions=None,
         prepare_projections: bool = True,
         gdn_buffers=None,
+        preencoded_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         self.world_size = 48 // module.num_v_heads
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
@@ -336,15 +337,64 @@ class PreparedGDN:
             scratch = replace(scratch, projected_qkv=projected_qkv, z=z)
             self.scratch = scratch
 
-        from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+        from b12x.gemm.blockscaled._linear import MXFP8LinearWeight, NVFP4LinearWeight
+        from .rms_norm import NVFP4Encoded, nvfp4_scale_storage_size
 
         deterministic = bool(getattr(session, "deterministic_output", False))
         self.output_encoding = None
+        self.output_encoding_nvfp4 = None
+        self._nvfp4_act_global_scale = None
         if (prepare_projections and mode == "prefill" and partitions is None
-                and not deterministic
-                and not sm103.is_sm103(self.device) and isinstance(projections["out_proj"], MXFP8LinearWeight)):
-            self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
-                                   else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
+                and not deterministic and not sm103.is_sm103(self.device)):
+            out_w = projections["out_proj"]
+            if (isinstance(out_w, NVFP4LinearWeight)
+                    and out_w.activation_global_scale is not None
+                    and self.tokens >= 2048 and self.tokens % 128 == 0
+                    and self.device.type == "cuda"
+                    and torch.cuda.get_device_capability(self.device) in ((12, 0), (12, 1))
+                    and out_w.in_features == out_w.padded_in_features
+                    and out_w.in_features % 128 == 0 and out_w.out_features % 16 == 0):
+                cols = self.value_heads * 128
+                scale_bytes = nvfp4_scale_storage_size(self.tokens, cols)
+                # Share scratch.gated (unused when output_norm writes NVFP4 directly) across all 36 layers.
+                raw_u8 = scratch.gated.view(torch.uint8).reshape(-1)
+                val_bytes = self.tokens * (cols // 2)
+                sc_start = ((val_bytes + 255) // 256) * 256
+                val_buf = raw_u8[:val_bytes].view(self.tokens, cols // 2)
+                sc_buf = raw_u8[sc_start : sc_start + scale_bytes]
+                alpha_val = persistent_copy(
+                    (1.0 / (out_w.activation_global_scale * out_w.global_scale)).reshape(1).contiguous()
+                )
+                record_numeric_tensor(alpha_val)
+                self.output_encoding_nvfp4 = NVFP4Encoded(val_buf, sc_buf, alpha_val)
+                self._nvfp4_act_global_scale = out_w.activation_global_scale
+            elif isinstance(out_w, MXFP8LinearWeight):
+                self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
+                                       else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
+
+        self._input_nvfp4_alphas: dict[str, torch.Tensor] = {}
+
+        def _maybe_input_nvfp4(key: str, weight):
+            if preencoded_nvfp4 is None or key not in ("in_proj_qkvz", "in_proj_qkv", "in_proj_z"):
+                return None
+            if (
+                isinstance(weight, NVFP4LinearWeight)
+                and weight.activation_global_scale is not None
+                and abs(float(weight.activation_global_scale.item()) - 2.0) < 1e-6
+                and weight.in_features == weight.padded_in_features == source.shape[1]
+                and weight.in_features % 128 == 0
+                and weight.out_features % 16 == 0
+                and self.tokens >= 1024
+                and self.tokens % 128 == 0
+            ):
+                val_buf, sc_buf = preencoded_nvfp4
+                alpha_val = persistent_copy(
+                    (1.0 / (weight.activation_global_scale * weight.global_scale)).reshape(1).contiguous()
+                )
+                record_numeric_tensor(alpha_val)
+                self._input_nvfp4_alphas[key] = alpha_val
+                return NVFP4Encoded(val_buf, sc_buf, alpha_val)
+            return None
 
         def projection(key, inputs, output):
             weight = projections[key]
@@ -353,9 +403,13 @@ class PreparedGDN:
                 return TensorFP8Projection(inputs, weight, output, staging=projection_staging, **options)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(inputs, weight, output, **options)
+            enc_nvfp4 = self.output_encoding_nvfp4 if key == "out_proj" else _maybe_input_nvfp4(key, weight)
             return QuantizedProjection(inputs, weight, output, activation_mode="auto",
-                                       allow_bf16_atomic_reduction=False if key == "in_proj_qkvzba" else None,
-                                       workspace=projection_workspace, encoded=self.output_encoding if key == "out_proj" else None, **options)
+                                       allow_bf16_atomic_reduction=False if (key == "in_proj_qkvzba" and isinstance(weight, MXFP8LinearWeight)) else None,
+                                       workspace=projection_workspace,
+                                       encoded=self.output_encoding if key == "out_proj" else None,
+                                       encoded_nvfp4=enc_nvfp4,
+                                       **options)
 
         if prepare_projections:
             if self.fused_qkvzba:
@@ -580,18 +634,20 @@ class PreparedGDN:
             )
         if mode != "decode" or (self.recovered is not None and not self.fused_recovery_norm):
             # Qwen's gated norm, fused: it rounds normalized values to BF16 before weighting.
-            if mode != "decode" and self.output_encoding is None and tensor_fp8_out:
+            if mode != "decode" and self.output_encoding is None and self.output_encoding_nvfp4 is None and tensor_fp8_out:
                 self.fp8_output_scale = projections["out_proj"].input_scale
                 self.gated_fp8 = scratch.gated_fp8
             self.output_norm = PreparedGatedRMSNorm(
                 scratch.recurrence.view(self.tokens, self.value_heads, 128),
                 scratch.z.view(self.tokens, self.value_heads, 128), module.norm.weight,
-                None if (self.output_encoding is not None or self.gated_fp8 is not None)
+                None if (self.output_encoding is not None or self.output_encoding_nvfp4 is not None or self.gated_fp8 is not None)
                 else scratch.gated.view(self.tokens, self.value_heads, 128),
                 metadata.num_tokens,
                 eps=module.norm.variance_epsilon, round_normalized=True, activation=module.norm.activation,
                 encoded=self.output_encoding, z_scale=self._z_scale_tensor,
-                fp8_output=self.gated_fp8, fp8_input_scale=self.fp8_output_scale)
+                fp8_output=self.gated_fp8, fp8_input_scale=self.fp8_output_scale,
+                encoded_nvfp4=self.output_encoding_nvfp4,
+                nvfp4_global_scale=self._nvfp4_act_global_scale)
 
     def functional(self, *, session, dynamic_metadata=False):
         """Keep selected kernels and persistent state while tracing intermediate allocations."""
@@ -602,12 +658,20 @@ class PreparedGDN:
         self._has_partitions = self.partitions is not None
         self._functional_ready = False
         self.encoding_layout = ()
+        self.nvfp4_encoding_layout = None
         if self.output_encoding is not None:
             from b12x.quantization import mxfp8
 
             self.encoding_layout = tuple((tuple(base.shape), base.dtype) for base in (
                 self.output_encoding.values, self.output_encoding.scale_rows.view(torch.uint8),
                 mxfp8.dense_scale_storage(self.output_encoding.scale_mma)))
+        elif self.output_encoding_nvfp4 is not None:
+            enc_vals, enc_scales, enc_alpha = self.output_encoding_nvfp4
+            self.nvfp4_encoding_layout = (
+                tuple(enc_vals.shape),
+                tuple(enc_scales.shape),
+                enc_alpha,
+            )
         if hasattr(self, "projections"):
             for projection in self.projections.values():
                 projection.functional(session=session)
@@ -640,6 +704,7 @@ class PreparedGDN:
         self.recurrent_binding = None
         self.scratch = None
         self.output_encoding = None
+        self.output_encoding_nvfp4 = None
         self.gated_fp8 = None
         self.workspace = None
         self._binding_workspace = None
@@ -697,17 +762,34 @@ class PreparedGDN:
                 metadata.num_tokens, recurrence, self.recurrent_plan.handle, 128 ** -.5, 1e-6, None, None)
         recurrence = recurrence.view(self.tokens, self.value_heads, 128)
         encoded = None
+        encoded_nvfp4 = None
         if self.encoding_layout:
             encoded = tuple(torch.empty(shape, dtype=dtype, device=projected.device) if index == 0
                             else torch.full(shape, 127, dtype=dtype, device=projected.device)
                             for index, (shape, dtype) in enumerate(self.encoding_layout))
-        gated = self.output_norm(recurrence, z.view_as(recurrence), encoded_bases=encoded,
-                                 live=metadata.num_tokens)
-        return (recurrence if gated is None else gated).view(self.tokens, -1), encoded
+        elif getattr(self, "nvfp4_encoding_layout", None) is not None:
+            from .rms_norm import NVFP4Encoded
 
-    def _functional(self, source, *, fp8_source=None, records=None, metadata=None, partitions=None):
+            val_shape, sc_shape, alpha = self.nvfp4_encoding_layout
+            encoded_nvfp4 = NVFP4Encoded(
+                torch.empty(val_shape, dtype=torch.uint8, device=projected.device),
+                torch.empty(sc_shape, dtype=torch.uint8, device=projected.device),
+                alpha,
+            )
+        if encoded_nvfp4 is not None:
+            gated = self.output_norm(recurrence, z.view_as(recurrence), encoded_bases=encoded,
+                                     encoded_nvfp4=encoded_nvfp4, live=metadata.num_tokens)
+        else:
+            gated = self.output_norm(recurrence, z.view_as(recurrence), encoded_bases=encoded,
+                                     live=metadata.num_tokens)
+        return (recurrence if gated is None else gated).view(self.tokens, -1), (encoded_nvfp4 if encoded_nvfp4 is not None else encoded)
+
+    def _functional(self, source, *, fp8_source=None, encoded_nvfp4=None, records=None, metadata=None, partitions=None):
         if not self._functional_ready:
             raise RuntimeError("functional GDN requires completed sequence binding finalization")
+        from .rms_norm import NVFP4Encoded
+
+        input_nvfp4_alphas = getattr(self, "_input_nvfp4_alphas", {})
         if self.fused_qkvzba:
             packed = self.projections["in_proj_qkvzba"](source)
             qkvz, ba = packed.split((16384 // self.world_size, 96 // self.world_size), dim=-1)
@@ -716,13 +798,29 @@ class PreparedGDN:
         else:
             if self.fused_qkvz:
                 qkvz_proj = self.projections["in_proj_qkvz"]
-                qkvz_in = fp8_source if (fp8_source is not None and isinstance(qkvz_proj, TensorFP8Projection)) else source
-                qkvz = qkvz_proj(qkvz_in)
+                alpha_val = input_nvfp4_alphas.get("in_proj_qkvz")
+                if alpha_val is not None:
+                    if encoded_nvfp4 is None:
+                        raise ValueError("GDN in_proj_qkvz requires pre-quantized NVFP4 source")
+                    qkvz = qkvz_proj(encoded_nvfp4=NVFP4Encoded(encoded_nvfp4[0], encoded_nvfp4[1], alpha_val))
+                else:
+                    qkvz_in = fp8_source if (fp8_source is not None and isinstance(qkvz_proj, TensorFP8Projection)) else source
+                    qkvz = qkvz_proj(qkvz_in)
             else:
                 qkvz = None
                 qkv_proj, z_proj = self.projections["in_proj_qkv"], self.projections["in_proj_z"]
-                projected = qkv_proj(fp8_source if (fp8_source is not None and isinstance(qkv_proj, TensorFP8Projection)) else source)
-                z = z_proj(fp8_source if (fp8_source is not None and isinstance(z_proj, TensorFP8Projection)) else source)
+                a_qkv = input_nvfp4_alphas.get("in_proj_qkv")
+                a_z = input_nvfp4_alphas.get("in_proj_z")
+                projected = (
+                    qkv_proj(encoded_nvfp4=NVFP4Encoded(encoded_nvfp4[0], encoded_nvfp4[1], a_qkv))
+                    if a_qkv is not None
+                    else qkv_proj(fp8_source if (fp8_source is not None and isinstance(qkv_proj, TensorFP8Projection)) else source)
+                )
+                z = (
+                    z_proj(encoded_nvfp4=NVFP4Encoded(encoded_nvfp4[0], encoded_nvfp4[1], a_z))
+                    if a_z is not None
+                    else z_proj(fp8_source if (fp8_source is not None and isinstance(z_proj, TensorFP8Projection)) else source)
+                )
             ba = self.projections["in_proj_ba"](source)
         if qkvz is not None:
             projected, z = qkvz.split((10240 // self.world_size, 6144 // self.world_size), dim=-1)
@@ -748,11 +846,14 @@ class PreparedGDN:
             gated, encoded = partitions.combine(outputs), None
         if encoded is None:
             return self.projections["out_proj"](gated)
+        from .rms_norm import NVFP4Encoded
+        if isinstance(encoded, NVFP4Encoded):
+            return self.projections["out_proj"](encoded_nvfp4=encoded)
         return self.projections["out_proj"](gated, encoded_bases=encoded)
 
-    def __call__(self, source: torch.Tensor, *, fp8_source=None, records=None, metadata=None, partitions=None) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, fp8_source=None, encoded_nvfp4=None, records=None, metadata=None, partitions=None) -> torch.Tensor:
         if getattr(self, "_functional_requested", False):
-            return self._functional(source, fp8_source=fp8_source, records=records, metadata=metadata, partitions=partitions)
+            return self._functional(source, fp8_source=fp8_source, encoded_nvfp4=encoded_nvfp4, records=records, metadata=metadata, partitions=partitions)
         if records is not None or metadata is not None or partitions is not None:
             raise ValueError("runtime GDN operands require functional execution")
         scratch = self.scratch
@@ -777,6 +878,8 @@ class PreparedGDN:
                 part.gather(scratch.projected_ba, part.scratch.projected_ba)
                 sequence.run_sequence()
             self.partitions.combine(tuple(part.scratch.gated for part in self.partitions.parts), scratch.gated)
+        if self.output_encoding_nvfp4 is not None:
+            return self.projections["out_proj"](encoded_nvfp4=self.output_encoding_nvfp4)
         return self.projections["out_proj"](self.gated_fp8 if self.gated_fp8 is not None else scratch.gated)
 
     def run_sequence(self):

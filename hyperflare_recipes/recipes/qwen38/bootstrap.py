@@ -526,11 +526,18 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
         transient.enter_context(core_storage.transient())
+    nvfp4_dense = (
+        not config.deterministic
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+        and torch.cuda.get_device_properties(device).multi_processor_count <= 64
+    )
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
         force_moe_decode_a16=config.force_moe_decode_a16,
         expert_scale_compression=config.expert_scale_compression,
-        language_model_only=config.language_model_only)
+        language_model_only=config.language_model_only,
+        nvfp4_dense=nvfp4_dense)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 

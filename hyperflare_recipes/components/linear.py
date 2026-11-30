@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
+import weakref
 
 import torch
 from b12x.gemm import bf16_gemv, blockscaled
@@ -15,12 +16,108 @@ from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103_projection
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from hyperflare_recipes.fixtures import bf16_gemv as bf16_fixtures
 from hyperflare_recipes.fixtures import blockscaled_gemm as gemm_fixtures
 from hyperflare_recipes.fixtures.projection import input_factory
 from ignition.preparation.scratch import ScratchArena, prime_owners, scratch_storage
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+
+_MXFP8_TO_NVFP4_CACHE: dict[tuple[int, int, int, int], object] = {}
+_NVFP4_PREFILL_ACT_GLOBAL_SCALE = 2.0
+
+
+def repack_mxfp8_to_nvfp4(weight, *, cache: bool = True):
+    """Repack an MXFP8LinearWeight into an NVFP4LinearWeight for SM12x execution."""
+    import triton
+    from b12x._lib.intrinsics.reference import as_grouped_scale_view
+    from b12x.gemm.blockscaled._linear import MXFP8LinearWeight, NVFP4LinearWeight
+    from b12x.gemm.blockscaled._quantize import _quantize
+
+    if not isinstance(weight, MXFP8LinearWeight):
+        raise TypeError("repack_mxfp8_to_nvfp4 requires an MXFP8LinearWeight")
+    values = weight.weight.values
+    n_rows, k_cols = int(weight.out_features), int(weight.in_features)
+    key = (id(values), int(values.data_ptr()), n_rows, k_cols)
+    if cache:
+        cached = _MXFP8_TO_NVFP4_CACHE.get(key)
+        if cached is not None:
+            return cached
+    scales = weight.weight.scale_rows.view(torch.uint8).reshape(n_rows, k_cols // 32)
+    device = values.device
+    chunk_rows = 2048
+
+    # Pass 1: exact global absmax across the dequantized MXFP8 weight.
+    max_abs = 0.0
+    for start in range(0, n_rows, chunk_rows):
+        end = min(start + chunk_rows, n_rows)
+        exp = scales[start:end].to(torch.int32) - 127
+        sc = torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
+        chunk_f = values[start:end].float().view(end - start, k_cols // 32, 32) * sc.unsqueeze(-1)
+        val = float(chunk_f.abs().max().item())
+        if val > max_abs:
+            max_abs = val
+    w_gs_val = (6.0 * 448.0) / max(max_abs, 1e-12)
+    w_gs = persistent_copy(torch.tensor([w_gs_val], dtype=torch.float32, device=device))
+    a_gs = persistent_copy(torch.tensor([_NVFP4_PREFILL_ACT_GLOBAL_SCALE], dtype=torch.float32, device=device))
+
+    # Pass 2: quantize dequantized BF16 chunks directly into persistent NVFP4 storage.
+    n_pad = ((n_rows + 127) // 128) * 128
+    k_sf = (((k_cols // 16) + 3) // 4) * 4
+    w_q_p = persistent_empty((n_rows, k_cols // 2), torch.uint8, device)
+    w_s_p = persistent_zeros((n_pad * k_sf,), torch.uint8, device)
+    alpha_dummy = torch.empty((1,), dtype=torch.float32, device=device)
+    groups = k_cols // 16
+    chunks = 128 if groups >= 128 else (64 if groups >= 64 else 32)
+    warps = 4 if chunks == 128 else (2 if chunks == 64 else 1)
+
+    for start in range(0, n_rows, chunk_rows):
+        end = min(start + chunk_rows, n_rows)
+        rows_c = end - start
+        exp = scales[start:end].to(torch.int32) - 127
+        sc = torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
+        chunk_bf16 = (
+            values[start:end].float().view(rows_c, k_cols // 32, 32) * sc.unsqueeze(-1)
+        ).reshape(rows_c, k_cols).to(torch.bfloat16).contiguous()
+        c_pad = ((rows_c + 127) // 128) * 128
+        s_off = (start // 128) * 128 * k_sf
+        _quantize[(c_pad, triton.cdiv(groups, chunks))](
+            chunk_bf16,
+            w_q_p[start:end],
+            w_s_p[s_off : s_off + c_pad * k_sf],
+            w_gs,
+            w_gs,
+            alpha_dummy,
+            rows_c,
+            INPUT_K=k_cols,
+            K=k_cols,
+            FP4=True,
+            RECIPROCAL=True,
+            GROUP=16,
+            CHUNKS=chunks,
+            SWIGLU=False,
+            PAD_SCALE_ROWS=True,
+            USE_PTX_FP4=True,
+            num_warps=warps,
+        )
+
+    del alpha_dummy
+    for t in (w_q_p, w_s_p, w_gs, a_gs):
+        record_numeric_tensor(t)
+    packed = NVFP4LinearWeight(
+        values=w_q_p,
+        scale_mma=as_grouped_scale_view(w_s_p.view(1, -1), n_rows, k_cols),
+        global_scale=w_gs,
+        global_scale_kind="reciprocal",
+        in_features=k_cols,
+        out_features=n_rows,
+        activation_global_scale=a_gs,
+    )
+    if cache:
+        _MXFP8_TO_NVFP4_CACHE[key] = packed
+        weakref.finalize(values, _MXFP8_TO_NVFP4_CACHE.pop, key, None)
+    return packed
 
 
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,

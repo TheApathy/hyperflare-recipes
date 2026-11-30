@@ -142,7 +142,8 @@ class ModelWeights:
              shard: TensorParallelShard = TensorParallelShard(0, 1),
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
              expert_scale_compression: str | None = None,
-             language_model_only: bool = False) -> ModelWeights:
+             language_model_only: bool = False,
+             nvfp4_dense: bool = False) -> ModelWeights:
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen3.8 expert scale compression must be None or 'csf'")
         device = torch.device(device)
@@ -177,7 +178,8 @@ class ModelWeights:
         layers = []
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
-                              language_model_only=language_model_only) as loader:
+                              language_model_only=language_model_only,
+                              nvfp4_dense=nvfp4_dense) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
@@ -540,6 +542,24 @@ class PreparedDecoder:
             layer_gdn_meta = state.gdn
             layer_qsa_meta = state.qsa
         source = layer_scratch.hyperconnection.block_input
+        self._hc_emits_nvfp4 = (
+            not self.pipelined_prefill
+            and state.mode == "prefill"
+            and source.shape[0] >= 1024
+            and source.shape[0] % 1024 == 0
+            and source.device.type == "cuda"
+            and torch.cuda.get_device_capability(source.device) in ((12, 0), (12, 1))
+            and not getattr(session, "deterministic_output", False)
+            and not sharded_hc
+        )
+        hc_nvfp4_prep = None
+        if self._hc_emits_nvfp4:
+            from hyperflare_recipes.components.rms_norm import nvfp4_scale_storage_size
+
+            hc_nvfp4_prep = (
+                torch.zeros((source.shape[0], source.shape[1] // 2), dtype=torch.uint8, device=source.device),
+                torch.zeros((nvfp4_scale_storage_size(source.shape[0], source.shape[1]),), dtype=torch.uint8, device=source.device),
+            )
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
         self.layers, self.reductions, self.pipelined_reductions = [], [], []
@@ -552,13 +572,15 @@ class PreparedDecoder:
             mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, layer_scratch.hyperconnection,
                 priming_state=layer_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
                 runtime=runtime, coordinator=coordinator)
+            attn_pre_nvfp4 = hc_nvfp4_prep if (hc_nvfp4_prep is not None and index >= 2) else None
             if index % 4 == 3:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
                     workspace=workspaces, projection_workspace=workspaces,
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
-                    qsa_shard_mode=qsa_shard_mode, coordinator=coordinator)
+                    qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
+                    preencoded_nvfp4=attn_pre_nvfp4)
             else:
                 gdn_scratch = layer_scratch.gdn
                 projected_qkvz = getattr(gdn_scratch, "projected_qkvz", None)
@@ -583,10 +605,12 @@ class PreparedDecoder:
                     session=session, name=f"{prefix}.gdn", checkpoint_export=False,
                     workspace=workspaces, projection_workspace=workspaces,
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
-                    partitions=getattr(state, "gdn_partitions", None))
+                    partitions=getattr(state, "gdn_partitions", None),
+                    preencoded_nvfp4=attn_pre_nvfp4)
             moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
                 scratch=layer_scratch.moe, workspace=workspaces,
-                projection_workspace=workspaces, prefill=state.mode == "prefill")
+                projection_workspace=workspaces, prefill=state.mode == "prefill",
+                preencoded_nvfp4=hc_nvfp4_prep)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if self.pipelined_prefill:
                 from ignition.components.collectives import ConcurrentAllReduce, PreparedAllReduce
@@ -716,13 +740,15 @@ class PreparedDecoder:
             return self
         self._functional_requested = True
         self.embedding.functional(session=session, dynamic_inputs=True)
+        hc_emit = bool(getattr(self, "_hc_emits_nvfp4", False))
+        num_layers = len(self.layers)
         for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
-            attn_hc.functional(session=session)
+            attn_hc.functional(session=session, emit_nvfp4=hc_emit)
             if index % 4 != 3:
                 attention.functional(session=session, dynamic_metadata=True)
             else:
                 attention.functional(session=session)
-            mlp_hc.functional(session=session)
+            mlp_hc.functional(session=session, emit_nvfp4=hc_emit and 1 <= index < num_layers - 1)
             moe.functional(session=session)
         for pair in self.reductions:
             for reduction in pair:
@@ -881,7 +907,7 @@ class PreparedDecoder:
             records = GDNLayerRecords.allocate(layers, rows, embedding.device,
                 key_heads=key_heads, value_heads=value_heads, width=width)
         capture = None if self.context_capture is None else self.context_capture.begin(runtime.capture_metadata)
-        pre_mixed = pre_injection = None
+        pre_mixed = pre_injection = pre_mixed_nvfp4 = None
         if self.pipelined_prefill:
             residual, normalized = self._run_pipelined(runtime, residual, capture)
         else:
@@ -890,29 +916,34 @@ class PreparedDecoder:
                 if index == 1:
                     residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
                     normalized = None
-                    pre_mixed = pre_injection = None
+                    pre_mixed = pre_injection = pre_mixed_nvfp4 = None
                 if pre_mixed is not None:
-                    mixed, injection = pre_mixed, pre_injection
-                    pre_mixed = pre_injection = None
+                    mixed, injection, mixed_nvfp4 = pre_mixed, pre_injection, pre_mixed_nvfp4
+                    pre_mixed = pre_injection = pre_mixed_nvfp4 = None
                 else:
                     mixed, injection = attn_hc.mix_runtime(residual, normalized)
+                    mixed_nvfp4 = None
                 if index % 4 != 3:
                     layer_records = None if records is None or index not in records.layers else records[index]
-                    block = attention(mixed, records=layer_records, metadata=runtime.gdn,
+                    block = attention(mixed, encoded_nvfp4=mixed_nvfp4, records=layer_records, metadata=runtime.gdn,
                                       partitions=getattr(runtime, "gdn_partitions", None))
                 else:
-                    block = attention(mixed, runtime.qsa)
+                    block = attention(mixed, runtime.qsa, encoded_nvfp4=mixed_nvfp4)
                 if self.reductions:
                     block = self.reductions[index][0](block)
-                residual, mixed, injection = attn_hc.combine_and_mix_runtime(residual, block, injection)
-                block = moe(mixed)
+                residual, mixed, injection, mixed_nvfp4 = attn_hc.combine_and_mix_runtime(
+                    residual, block, injection, want_nvfp4=True
+                )
+                block = moe(mixed, encoded_nvfp4=mixed_nvfp4)
                 if self.reductions:
                     block = self.reductions[index][1](block)
                 if index == 0 or (not self.sample and index + 1 == len(self.layers)):
                     residual = mlp_hc.combine_runtime(residual, block, injection)
                     normalized = None
                 else:
-                    residual, pre_mixed, pre_injection = mlp_hc.combine_and_mix_runtime(residual, block, injection)
+                    residual, pre_mixed, pre_injection, pre_mixed_nvfp4 = mlp_hc.combine_and_mix_runtime(
+                        residual, block, injection, want_nvfp4=True
+                    )
                     normalized = None
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
