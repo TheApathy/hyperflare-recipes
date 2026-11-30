@@ -422,7 +422,13 @@ class QuantizedProjection:
             raw_source = enc_values.view(rows, columns // 2, 1), lhs_scale_mma
             raw_weight = weight.values.view(weight.out_features, columns // 2, 1), weight.scale_mma
             raw_output = output.view(rows, weight.out_features, 1)
-            self._nvfp4_unit_alpha = abs(float(enc_alpha.item()) - 1.0) < 1e-6
+            w_gs_f = float(weight.global_scale.item())
+            a_gs_f = float(self.activation_scale.item())
+            if getattr(weight, "global_scale_kind", "reciprocal") == "reciprocal":
+                expected_alpha = 1.0 / (w_gs_f * a_gs_f)
+            else:
+                expected_alpha = w_gs_f / a_gs_f
+            self._nvfp4_unit_alpha = abs(expected_alpha - 1.0) < 1e-6
             query_alpha = None if self._nvfp4_unit_alpha else enc_alpha
             query = blockscaled.query_from_call(
                 raw_source, raw_weight, out=raw_output, alpha=query_alpha,
