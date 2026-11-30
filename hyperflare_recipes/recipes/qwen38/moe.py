@@ -30,6 +30,18 @@ from .weights import QwenWeightLoader
 from ignition.preparation.rebuild_manifest import weight_container
 
 _PACKED_ROUTER_GATE_CACHE: dict[int, tuple[object, torch.Tensor]] = {}
+_PACKED_LOGITS_SCRATCH_CACHE: dict[int, tuple[object, torch.Tensor]] = {}
+
+
+def _shared_packed_logits(router_logits: torch.Tensor) -> torch.Tensor:
+    key = id(router_logits)
+    entry = _PACKED_LOGITS_SCRATCH_CACHE.get(key)
+    if entry is not None and entry[0]() is router_logits and entry[1].shape == (router_logits.shape[0], 528):
+        return entry[1]
+    buf = torch.zeros((router_logits.shape[0], 528), dtype=router_logits.dtype, device=router_logits.device)
+    _PACKED_LOGITS_SCRATCH_CACHE[key] = (weak_ref(router_logits), buf)
+    weak_finalize(router_logits, _PACKED_LOGITS_SCRATCH_CACHE.pop, key, None)
+    return buf
 
 
 def _packed_router_and_shared_gate(router: torch.Tensor, shared_gate: torch.Tensor) -> torch.Tensor:
@@ -297,7 +309,7 @@ class PreparedQwenMoe:
         )
         if self._packed_router_gate:
             packed_weight = _packed_router_and_shared_gate(weights.router, weights.shared.gate)
-            packed_logits = torch.zeros((source.shape[0], 528), dtype=torch.bfloat16, device=source.device)
+            packed_logits = _shared_packed_logits(self.router_logits)
             self.router_projection = UnquantizedProjection(source, packed_weight, packed_logits,
                 session=session, name=f"{name}.router")
             self.routing = PreparedRouter(packed_logits[:, :512], self.router, session=session, name=f"{name}.route_topk")
