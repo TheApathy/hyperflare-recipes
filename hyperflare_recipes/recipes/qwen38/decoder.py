@@ -881,6 +881,7 @@ class PreparedDecoder:
             records = GDNLayerRecords.allocate(layers, rows, embedding.device,
                 key_heads=key_heads, value_heads=value_heads, width=width)
         capture = None if self.context_capture is None else self.context_capture.begin(runtime.capture_metadata)
+        pre_mixed = pre_injection = None
         if self.pipelined_prefill:
             residual, normalized = self._run_pipelined(runtime, residual, capture)
         else:
@@ -889,7 +890,12 @@ class PreparedDecoder:
                 if index == 1:
                     residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
                     normalized = None
-                mixed, injection = attn_hc.mix_runtime(residual, normalized)
+                    pre_mixed = pre_injection = None
+                if pre_mixed is not None:
+                    mixed, injection = pre_mixed, pre_injection
+                    pre_mixed = pre_injection = None
+                else:
+                    mixed, injection = attn_hc.mix_runtime(residual, normalized)
                 if index % 4 != 3:
                     layer_records = None if records is None or index not in records.layers else records[index]
                     block = attention(mixed, records=layer_records, metadata=runtime.gdn,
@@ -898,8 +904,7 @@ class PreparedDecoder:
                     block = attention(mixed, runtime.qsa)
                 if self.reductions:
                     block = self.reductions[index][0](block)
-                residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
-                mixed, injection = mlp_hc.mix_runtime(residual, normalized)
+                residual, mixed, injection = attn_hc.combine_and_mix_runtime(residual, block, injection)
                 block = moe(mixed)
                 if self.reductions:
                     block = self.reductions[index][1](block)
@@ -907,7 +912,8 @@ class PreparedDecoder:
                     residual = mlp_hc.combine_runtime(residual, block, injection)
                     normalized = None
                 else:
-                    residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
+                    residual, pre_mixed, pre_injection = mlp_hc.combine_and_mix_runtime(residual, block, injection)
+                    normalized = None
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
                 if index in self.context_layers:
@@ -918,7 +924,7 @@ class PreparedDecoder:
             if self.completion_recorder is not None:
                 self.completion_recorder()
             return None, None, DecoderAuxiliary(residual, None if capture is None else capture[0]), records
-        hidden, _ = self.final_mixer.mix_runtime(residual, normalized)
+        hidden = pre_mixed if pre_mixed is not None else self.final_mixer.mix_runtime(residual, normalized)[0]
         if self.scoring is not None:
             self.scoring(hidden)
         sample = self.state.finish_runtime(runtime, hidden, residual)

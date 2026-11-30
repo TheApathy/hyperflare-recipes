@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+import itertools
+import weakref
 
 import torch
+from b12x.gemm import bf16_gemv, hyperconnection_gate
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
@@ -18,6 +21,145 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from ignition.preparation.tuning import declare, register_finalizer
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
+
+_COMBINE_MIX_CONTEXTS = weakref.WeakValueDictionary()
+_COMBINE_MIX_HANDLES = itertools.count()
+_L2_TILE_CHUNK_TOKENS = 1024
+
+
+@torch.library.custom_op(
+    "flare::qwen38_hc_combine_and_mix",
+    mutates_args=(
+        "combined",
+        "mixed",
+        "next_injection",
+        "normalized_tile",
+        "projected_tile",
+        "bottleneck_tile",
+        "gate_workspace_tile",
+    ),
+)
+def _hc_combine_and_mix(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    combined: torch.Tensor,
+    mixed: torch.Tensor,
+    next_injection: torch.Tensor,
+    normalized_tile: torch.Tensor,
+    projected_tile: torch.Tensor,
+    bottleneck_tile: torch.Tensor,
+    gate_workspace_tile: torch.Tensor,
+    handle: int,
+) -> None:
+    _COMBINE_MIX_CONTEXTS[handle].run(
+        residual,
+        block_output,
+        injection,
+        norm_gain,
+        down_weight,
+        gate_weight,
+        combined,
+        mixed,
+        next_injection,
+        normalized_tile,
+        projected_tile,
+        bottleneck_tile,
+        gate_workspace_tile,
+    )
+
+
+@_hc_combine_and_mix.register_fake
+def _fake_hc_combine_and_mix(
+    residual,
+    block_output,
+    injection,
+    norm_gain,
+    down_weight,
+    gate_weight,
+    combined,
+    mixed,
+    next_injection,
+    normalized_tile,
+    projected_tile,
+    bottleneck_tile,
+    gate_workspace_tile,
+    handle,
+):
+    pass
+
+
+class _CombineAndMixRunner:
+    """Execute combine_norm -> down -> scaled_silu -> gate in L2-resident row slices."""
+
+    def __init__(self, mixer: PreparedHyperconnection, chunk_tokens: int) -> None:
+        following = mixer.following
+        self.combine_norm_plan = mixer.plans["combine_norm"]
+        self.down_plan = following.down.plan
+        self.silu_handle = following.plans["scaled_silu"].handle
+        self.gate_plan = following.gate.plan
+        self.eps = float(following.eps)
+        self.lowrank = int(following.lowrank)
+        self.has_injection = bool(following.has_injection)
+        self.tokens = int(mixer.tokens)
+        self.chunk_tokens = int(chunk_tokens)
+        self.handle = next(_COMBINE_MIX_HANDLES)
+        _COMBINE_MIX_CONTEXTS[self.handle] = self
+
+    def run(
+        self,
+        residual: torch.Tensor,
+        block_output: torch.Tensor,
+        injection: torch.Tensor,
+        norm_gain: torch.Tensor,
+        down_weight: torch.Tensor,
+        gate_weight: torch.Tensor,
+        combined: torch.Tensor,
+        mixed: torch.Tensor,
+        next_injection: torch.Tensor,
+        normalized_tile: torch.Tensor,
+        projected_tile: torch.Tensor,
+        bottleneck_tile: torch.Tensor,
+        gate_workspace_tile: torch.Tensor,
+    ) -> None:
+        step = self.chunk_tokens
+        lowrank = self.lowrank
+        for start in range(0, self.tokens, step):
+            end = start + step
+            hc.run_combine_norm(
+                residual[start:end],
+                block_output[start:end],
+                injection[start:end],
+                norm_gain,
+                eps=self.eps,
+                zero_centered=False,
+                plan=self.combine_norm_plan,
+                out=(combined[start:end], normalized_tile),
+            )
+            bf16_gemv.mm(
+                normalized_tile,
+                down_weight,
+                out=projected_tile,
+                plan=self.down_plan,
+            )
+            if self.has_injection:
+                next_injection[start:end].copy_(projected_tile[:, lowrank:lowrank + 4])
+            torch.ops.b12x.hyperconnection_scaled_silu(
+                projected_tile[:, :lowrank],
+                bottleneck_tile,
+                self.silu_handle,
+            )
+            hyperconnection_gate.run(
+                bottleneck_tile,
+                gate_weight,
+                normalized_tile,
+                out=mixed[start:end],
+                workspace=gate_workspace_tile,
+                plan=self.gate_plan,
+            )
 
 
 def hyperconnection_extents(shard, sharded: bool):
@@ -217,6 +359,7 @@ class PreparedHyperconnection:
         }
         if getattr(session, "deterministic_output", False):
             combine_norm_invocation["deterministic_output"] = True
+        self._deterministic_combine_norm = bool(getattr(session, "deterministic_output", False))
         plan = hc.plan(caps, invocation=FrozenMapping(combine_norm_invocation))
         arguments = (priming_state, self.scratch.block_input, self.scratch.injection_logits,
                      following.norm_gain, self.scratch.gate_workspace,
@@ -232,12 +375,26 @@ class PreparedHyperconnection:
         self.has_injection = self.injection is not None
         self.down.functional(session=session)
         self.gate.functional(session=session)
+        self._combine_mix_runner = None
         register_finalizer(session, self._finalize_functional)
         return self
 
     def _finalize_functional(self):
         self.bindings.clear()
         self.scratch = self.injection = None
+        following = getattr(self, "following", None)
+        if (
+            following is not None
+            and "combine_norm" in self.plans
+            and not getattr(self, "_deterministic_combine_norm", False)
+            and self.tokens >= 2 * _L2_TILE_CHUNK_TOKENS
+            and self.tokens % _L2_TILE_CHUNK_TOKENS == 0
+            and following.lowrank == 320
+            and not getattr(following.down, "dense", False)
+            and following.down.bias is None
+            and hasattr(following.gate, "plan")
+        ):
+            self._combine_mix_runner = _CombineAndMixRunner(self, _L2_TILE_CHUNK_TOKENS)
 
     def mix_runtime(self, residual, normalized=None):
         if normalized is None:
@@ -262,3 +419,43 @@ class PreparedHyperconnection:
         return hc.run_combine_norm(residual, block_output, injection, self.following.norm_gain,
             eps=self.following.eps, zero_centered=False, plan=self.plans["combine_norm"],
             out=(combined, normalized))
+
+    def combine_and_mix_runtime(self, residual, block_output, injection):
+        runner = getattr(self, "_combine_mix_runner", None)
+        following = self.following
+        if runner is None:
+            combined, normalized = self.combine_norm_runtime(residual, block_output, injection)
+            mixed, next_injection = following.mix_runtime(combined, normalized)
+            return combined, mixed, next_injection
+        device = residual.device
+        dtype = residual.dtype
+        chunk = runner.chunk_tokens
+        combined = torch.empty_like(residual)
+        mixed = torch.empty((self.tokens, 2560), dtype=dtype, device=device)
+        next_injection = torch.empty(
+            (self.tokens if following.has_injection else 1, 4),
+            dtype=dtype,
+            device=device,
+        )
+        normalized_tile = torch.empty((chunk, 10240), dtype=dtype, device=device)
+        projected_width = following.down.output_layout[0][1]
+        projected_tile = torch.empty((chunk, projected_width), dtype=dtype, device=device)
+        bottleneck_tile = torch.empty((chunk, following.lowrank), dtype=dtype, device=device)
+        gate_workspace_tile = torch.empty((chunk, 10240), dtype=dtype, device=device)
+        _hc_combine_and_mix(
+            residual,
+            block_output,
+            injection,
+            following.norm_gain,
+            following.down.weight,
+            following.gate.weight,
+            combined,
+            mixed,
+            next_injection,
+            normalized_tile,
+            projected_tile,
+            bottleneck_tile,
+            gate_workspace_tile,
+            runner.handle,
+        )
+        return combined, mixed, (next_injection if following.has_injection else None)
