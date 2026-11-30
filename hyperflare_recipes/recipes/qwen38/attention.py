@@ -259,12 +259,31 @@ class PreparedAttention:
         )
         # When selection runs through PreparedShardedQSA, self.plan only performs cache_only
         # updates and sparse GQA, so it keeps the default 128 MiB score workspace. Unsharded
-        # SM103 sizes score_workspace_bytes to cover the full context; unsharded SM120 keeps
-        # b12x's default 128 MiB score workspace.
+        # SM103 sizes score_workspace_bytes to cover the full context; unsharded SM120/SM121
+        # uses a wider score workspace on high-memory non-deterministic prefills to avoid
+        # dozens of empty trailing score/topk chunks across 262K context.
+        def _sm12x_score_workspace():
+            if (
+                getattr(session, "deterministic_output", False)
+                or self.tokens < 2048
+                or source.device.type != "cuda"
+                or torch.cuda.get_device_capability(source.device) not in ((12, 0), (12, 1))
+            ):
+                return None
+            total_bytes = int(torch.cuda.get_device_properties(source.device).total_memory)
+            if total_bytes >= (96 << 30):
+                cap = 2048 << 20
+            elif total_bytes >= (48 << 30):
+                cap = 512 << 20
+            else:
+                return None
+            full_bytes = self.tokens * (context // 4) * 4
+            return min(max(full_bytes, 128 << 20), cap)
+
         score_workspace = (
             None if use_sharded
             else max(self.tokens * (context // 4) * 4, 128 << 20) if sm103.is_sm103(source.device)
-            else None
+            else _sm12x_score_workspace()
         )
         caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
                         max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,

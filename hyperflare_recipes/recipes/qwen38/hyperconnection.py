@@ -12,7 +12,13 @@ import itertools
 import weakref
 
 import torch
+import triton
 from b12x.gemm import bf16_gemv, hyperconnection_gate
+from b12x.gemm.hyperconnection_gate._kernel import (
+    projection_gate_fp8 as _projection_gate_fp8_kernel,
+    scaled_silu_fp8_and_inj as _scaled_silu_fp8_and_inj_kernel,
+)
+from b12x.norm.hyperconnection import _cute as hc_cute
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
@@ -23,8 +29,11 @@ from ignition.preparation.tuning import declare, register_finalizer
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 
 _COMBINE_MIX_CONTEXTS = weakref.WeakValueDictionary()
+_COMBINE_MIX_FP8_CONTEXTS = weakref.WeakValueDictionary()
 _COMBINE_MIX_HANDLES = itertools.count()
 _L2_TILE_CHUNK_TOKENS = 1024
+_L2_FP8_TILE_CHUNK_TOKENS = 2048
+_FP8_WARMED_KEYS: set[tuple[object, ...]] = set()
 
 
 @torch.library.custom_op(
@@ -90,6 +99,272 @@ def _fake_hc_combine_and_mix(
     handle,
 ):
     pass
+
+
+@torch.library.custom_op(
+    "flare::qwen38_hc_combine_and_mix_fp8",
+    mutates_args=(
+        "combined",
+        "mixed",
+        "next_injection",
+        "norm_fp8_tile",
+        "norm_scale_tile",
+        "projected_tile",
+        "bottleneck_fp8_tile",
+        "bottleneck_scale_tile",
+    ),
+)
+def _hc_combine_and_mix_fp8(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_fp8: torch.Tensor,
+    down_scale: torch.Tensor,
+    gate_fp8: torch.Tensor,
+    gate_scale: torch.Tensor,
+    combined: torch.Tensor,
+    mixed: torch.Tensor,
+    next_injection: torch.Tensor,
+    norm_fp8_tile: torch.Tensor,
+    norm_scale_tile: torch.Tensor,
+    projected_tile: torch.Tensor,
+    bottleneck_fp8_tile: torch.Tensor,
+    bottleneck_scale_tile: torch.Tensor,
+    handle: int,
+) -> None:
+    _COMBINE_MIX_FP8_CONTEXTS[handle].run(
+        residual,
+        block_output,
+        injection,
+        norm_gain,
+        down_fp8,
+        down_scale,
+        gate_fp8,
+        gate_scale,
+        combined,
+        mixed,
+        next_injection,
+        norm_fp8_tile,
+        norm_scale_tile,
+        projected_tile,
+        bottleneck_fp8_tile,
+        bottleneck_scale_tile,
+    )
+
+
+@_hc_combine_and_mix_fp8.register_fake
+def _fake_hc_combine_and_mix_fp8(
+    residual,
+    block_output,
+    injection,
+    norm_gain,
+    down_fp8,
+    down_scale,
+    gate_fp8,
+    gate_scale,
+    combined,
+    mixed,
+    next_injection,
+    norm_fp8_tile,
+    norm_scale_tile,
+    projected_tile,
+    bottleneck_fp8_tile,
+    bottleneck_scale_tile,
+    handle,
+):
+    pass
+
+
+def _quantize_fp8_pair(module: torch.nn.Module, down_weight: torch.Tensor, gate_weight: torch.Tensor):
+    """Cache per-row FP8 E4M3 weights and scales on ``module`` in persistent device storage."""
+    cached = getattr(module, "_flare_hc_fp8_weights", None)
+    if cached is not None:
+        return cached
+    with torch.no_grad():
+        down_scale_row = (
+            down_weight.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-6) / 448.0
+        )
+        down_fp8 = persistent_copy(
+            (down_weight.float() / down_scale_row)
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
+        down_scale_col = persistent_copy(down_scale_row.t().contiguous())
+
+        gate_scale_row = (
+            gate_weight.float().abs().amax(dim=1).clamp_min(1e-6) / 448.0
+        )
+        gate_fp8 = persistent_copy(
+            (gate_weight.float() / gate_scale_row[:, None])
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
+        gate_scale = persistent_copy(gate_scale_row.contiguous())
+    cached = (down_fp8, down_scale_col, gate_fp8, gate_scale)
+    module._flare_hc_fp8_weights = cached
+    return cached
+
+
+class _CombineAndMixFP8Runner:
+    """Execute combine_norm_fp8 -> down (_scaled_mm) -> scaled_silu_fp8 -> gate_fp8 in L2-resident slices."""
+
+    def __init__(self, mixer: PreparedHyperconnection, chunk_tokens: int) -> None:
+        following = mixer.following
+        self.eps = float(following.eps)
+        self.lowrank = int(following.lowrank)
+        self.has_injection = bool(following.has_injection)
+        self.tokens = int(mixer.tokens)
+        self.chunk_tokens = int(chunk_tokens)
+        self.handle = next(_COMBINE_MIX_HANDLES)
+        _COMBINE_MIX_FP8_CONTEXTS[self.handle] = self
+
+    def warm(
+        self,
+        device: torch.device,
+        norm_gain: torch.Tensor,
+        down_fp8: torch.Tensor,
+        down_scale: torch.Tensor,
+        gate_fp8: torch.Tensor,
+        gate_scale: torch.Tensor,
+    ) -> None:
+        key = (device, self.chunk_tokens, self.has_injection, int(down_fp8.shape[0]), self.lowrank)
+        if key in _FP8_WARMED_KEYS or torch.cuda.is_current_stream_capturing():
+            return
+        chunk = self.chunk_tokens
+        res = torch.zeros((chunk, 10240), dtype=torch.bfloat16, device=device)
+        blk = torch.zeros((chunk, 2560), dtype=torch.bfloat16, device=device)
+        inj = torch.zeros((chunk, 4), dtype=torch.bfloat16, device=device)
+        comb = torch.empty_like(res)
+        mixed = torch.empty((chunk, 2560), dtype=torch.bfloat16, device=device)
+        next_inj = torch.empty((chunk if self.has_injection else 1, 4), dtype=torch.bfloat16, device=device)
+        norm_fp8 = torch.empty((chunk, 10240), dtype=torch.float8_e4m3fn, device=device)
+        norm_scale = torch.empty((chunk, 1), dtype=torch.float32, device=device)
+        projected = torch.empty((chunk, int(down_fp8.shape[0])), dtype=torch.bfloat16, device=device)
+        bt_fp8 = torch.empty((chunk, self.lowrank), dtype=torch.float8_e4m3fn, device=device)
+        bt_scale = torch.empty((chunk,), dtype=torch.float32, device=device)
+        self._run_slice(
+            res, blk, inj, norm_gain, down_fp8, down_scale, gate_fp8, gate_scale,
+            comb, mixed, next_inj, norm_fp8, norm_scale, projected, bt_fp8, bt_scale,
+        )
+        _FP8_WARMED_KEYS.add(key)
+
+    def _run_slice(
+        self,
+        residual: torch.Tensor,
+        block_output: torch.Tensor,
+        injection: torch.Tensor,
+        norm_gain: torch.Tensor,
+        down_fp8: torch.Tensor,
+        down_scale: torch.Tensor,
+        gate_fp8: torch.Tensor,
+        gate_scale: torch.Tensor,
+        combined: torch.Tensor,
+        mixed: torch.Tensor,
+        next_injection: torch.Tensor,
+        norm_fp8_tile: torch.Tensor,
+        norm_scale_tile: torch.Tensor,
+        projected_tile: torch.Tensor,
+        bottleneck_fp8_tile: torch.Tensor,
+        bottleneck_scale_tile: torch.Tensor,
+    ) -> None:
+        chunk = int(residual.shape[0])
+        hc_cute.combine_norm_fp8(
+            residual,
+            block_output,
+            injection,
+            norm_gain,
+            combined,
+            norm_fp8_tile,
+            norm_scale_tile,
+            eps=self.eps,
+            streams=4,
+            hidden_size=2560,
+            zero_centered=False,
+        )
+        torch._scaled_mm(
+            norm_fp8_tile,
+            down_fp8.t(),
+            scale_a=norm_scale_tile,
+            scale_b=down_scale,
+            out_dtype=torch.bfloat16,
+            out=projected_tile,
+        )
+        _scaled_silu_fp8_and_inj_kernel[(chunk,)](
+            projected_tile,
+            next_injection,
+            bottleneck_fp8_tile,
+            bottleneck_scale_tile,
+            chunk,
+            int(projected_tile.stride(0)),
+            HAS_INJ=self.has_injection,
+            S=4,
+            R=self.lowrank,
+            BLOCK_R=triton.next_power_of_2(self.lowrank),
+            num_warps=4,
+        )
+        grid = (triton.cdiv(chunk, 64), triton.cdiv(2560, 64))
+        _projection_gate_fp8_kernel[grid](
+            bottleneck_fp8_tile,
+            bottleneck_scale_tile,
+            gate_fp8,
+            gate_scale,
+            norm_fp8_tile,
+            norm_scale_tile,
+            mixed,
+            chunk,
+            H=2560,
+            S=4,
+            R=self.lowrank,
+            BM=64,
+            BH=64,
+            BK=64,
+            num_warps=4,
+            num_stages=2,
+        )
+
+    def run(
+        self,
+        residual: torch.Tensor,
+        block_output: torch.Tensor,
+        injection: torch.Tensor,
+        norm_gain: torch.Tensor,
+        down_fp8: torch.Tensor,
+        down_scale: torch.Tensor,
+        gate_fp8: torch.Tensor,
+        gate_scale: torch.Tensor,
+        combined: torch.Tensor,
+        mixed: torch.Tensor,
+        next_injection: torch.Tensor,
+        norm_fp8_tile: torch.Tensor,
+        norm_scale_tile: torch.Tensor,
+        projected_tile: torch.Tensor,
+        bottleneck_fp8_tile: torch.Tensor,
+        bottleneck_scale_tile: torch.Tensor,
+    ) -> None:
+        step = self.chunk_tokens
+        for start in range(0, self.tokens, step):
+            end = start + step
+            self._run_slice(
+                residual[start:end],
+                block_output[start:end],
+                injection[start:end],
+                norm_gain,
+                down_fp8,
+                down_scale,
+                gate_fp8,
+                gate_scale,
+                combined[start:end],
+                mixed[start:end],
+                next_injection[start:end] if self.has_injection else next_injection,
+                norm_fp8_tile,
+                norm_scale_tile,
+                projected_tile,
+                bottleneck_fp8_tile,
+                bottleneck_scale_tile,
+            )
 
 
 class _CombineAndMixRunner:
@@ -283,6 +558,7 @@ class PreparedHyperconnection:
         if module.hc_count != 4 or module.hidden_size != 2560:
             raise ValueError("Qwen hyperconnection requires four streams of width 2560")
         self.scratch = scratch
+        self._module = module
         self.eps = module.hc_norm.eps
         self.norm_gain = normalization_gain(module)
         device = scratch.normalized.device
@@ -376,6 +652,8 @@ class PreparedHyperconnection:
         self.down.functional(session=session)
         self.gate.functional(session=session)
         self._combine_mix_runner = None
+        self._combine_mix_fp8_runner = None
+        self._fp8_weights = None
         register_finalizer(session, self._finalize_functional)
         return self
 
@@ -387,14 +665,38 @@ class PreparedHyperconnection:
             following is not None
             and "combine_norm" in self.plans
             and not getattr(self, "_deterministic_combine_norm", False)
-            and self.tokens >= 2 * _L2_TILE_CHUNK_TOKENS
-            and self.tokens % _L2_TILE_CHUNK_TOKENS == 0
             and following.lowrank == 320
             and not getattr(following.down, "dense", False)
             and following.down.bias is None
             and hasattr(following.gate, "plan")
         ):
-            self._combine_mix_runner = _CombineAndMixRunner(self, _L2_TILE_CHUNK_TOKENS)
+            device = following.norm_gain.device
+            sm12x = device.type == "cuda" and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+            if (
+                sm12x
+                and self.tokens >= _L2_TILE_CHUNK_TOKENS
+                and self.tokens % _L2_TILE_CHUNK_TOKENS == 0
+                and int(following.down.weight.shape[0]) % 16 == 0
+                and int(following.down.weight.shape[1]) == 10240
+                and getattr(following, "_module", None) is not None
+            ):
+                fp8_chunk = (
+                    _L2_FP8_TILE_CHUNK_TOKENS
+                    if self.tokens % _L2_FP8_TILE_CHUNK_TOKENS == 0
+                    else _L2_TILE_CHUNK_TOKENS
+                )
+                fp8_weights = _quantize_fp8_pair(
+                    following._module, following.down.weight, following.gate.weight
+                )
+                runner = _CombineAndMixFP8Runner(self, fp8_chunk)
+                runner.warm(device, following.norm_gain, *fp8_weights)
+                self._combine_mix_fp8_runner = runner
+                self._fp8_weights = fp8_weights
+            elif (
+                self.tokens >= 2 * _L2_TILE_CHUNK_TOKENS
+                and self.tokens % _L2_TILE_CHUNK_TOKENS == 0
+            ):
+                self._combine_mix_runner = _CombineAndMixRunner(self, _L2_TILE_CHUNK_TOKENS)
 
     def mix_runtime(self, residual, normalized=None):
         if normalized is None:
@@ -421,8 +723,47 @@ class PreparedHyperconnection:
             out=(combined, normalized))
 
     def combine_and_mix_runtime(self, residual, block_output, injection):
-        runner = getattr(self, "_combine_mix_runner", None)
+        fp8_runner = getattr(self, "_combine_mix_fp8_runner", None)
         following = self.following
+        if fp8_runner is not None:
+            down_fp8, down_scale, gate_fp8, gate_scale = self._fp8_weights
+            device = residual.device
+            dtype = residual.dtype
+            chunk = fp8_runner.chunk_tokens
+            combined = torch.empty_like(residual)
+            mixed = torch.empty((self.tokens, 2560), dtype=dtype, device=device)
+            next_injection = torch.empty(
+                (self.tokens if following.has_injection else 1, 4),
+                dtype=dtype,
+                device=device,
+            )
+            norm_fp8_tile = torch.empty((chunk, 10240), dtype=torch.float8_e4m3fn, device=device)
+            norm_scale_tile = torch.empty((chunk, 1), dtype=torch.float32, device=device)
+            projected_width = int(down_fp8.shape[0])
+            projected_tile = torch.empty((chunk, projected_width), dtype=dtype, device=device)
+            bottleneck_fp8_tile = torch.empty((chunk, following.lowrank), dtype=torch.float8_e4m3fn, device=device)
+            bottleneck_scale_tile = torch.empty((chunk,), dtype=torch.float32, device=device)
+            _hc_combine_and_mix_fp8(
+                residual,
+                block_output,
+                injection,
+                following.norm_gain,
+                down_fp8,
+                down_scale,
+                gate_fp8,
+                gate_scale,
+                combined,
+                mixed,
+                next_injection,
+                norm_fp8_tile,
+                norm_scale_tile,
+                projected_tile,
+                bottleneck_fp8_tile,
+                bottleneck_scale_tile,
+                fp8_runner.handle,
+            )
+            return combined, mixed, (next_injection if following.has_injection else None)
+        runner = getattr(self, "_combine_mix_runner", None)
         if runner is None:
             combined, normalized = self.combine_norm_runtime(residual, block_output, injection)
             mixed, next_injection = following.mix_runtime(combined, normalized)

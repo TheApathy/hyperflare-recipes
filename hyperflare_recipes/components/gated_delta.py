@@ -684,7 +684,7 @@ class PreparedGDN:
                 module.norm.variance_epsilon, 128 ** -.5, 0., self.recurrent_plan.handle)
             return gated.view(self.tokens, -1), None
         else:
-            recurrence = torch.zeros((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
+            recurrence = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
                                      device=projected.device)
             q, k, v = convolved.split((self.key_heads * 128, self.key_heads * 128, self.value_heads * 128), dim=-1)
             shape, stride, dtype = self.recurrence_scratch
