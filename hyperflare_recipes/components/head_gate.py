@@ -176,15 +176,35 @@ class PreparedHeadGateFP8:
 def _head_gate_nvfp4(
     Values,
     Gates,
+    RequestIds,
     OutValues,
     OutScales,
     GlobalScale,
     gate_stride,
     COLS: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    HAS_REQ_IDS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     blk = tl.program_id(1)
+    groups: tl.constexpr = COLS // 16
+    local_groups: tl.constexpr = BLOCK_C // 16
+    pair_col = blk * (BLOCK_C // 2) + tl.arange(0, BLOCK_C // 2)
+    group = blk * local_groups + tl.arange(0, local_groups)
+    if HAS_REQ_IDS:
+        req = tl.load(RequestIds + row)
+        if req < 0:
+            tl.store(
+                OutValues + row * (COLS // 2) + pair_col,
+                tl.zeros((BLOCK_C // 2,), dtype=tl.uint8),
+                mask=pair_col < (COLS // 2),
+            )
+            tl.store(
+                OutScales + _scale_offset(tl.program_id(0), group, groups),
+                tl.zeros((local_groups,), dtype=tl.uint8),
+                mask=group < groups,
+            )
+            return
     col = blk * BLOCK_C + tl.arange(0, BLOCK_C)
     mask = col < COLS
     values = tl.load(Values + row * COLS + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
@@ -192,8 +212,6 @@ def _head_gate_nvfp4(
     gate_sig = tl.sigmoid(gates).to(tl.bfloat16).to(tl.float32)
     gated = (values * gate_sig).to(tl.bfloat16).to(tl.float32)
 
-    groups: tl.constexpr = COLS // 16
-    local_groups: tl.constexpr = BLOCK_C // 16
     x_pairs = tl.reshape(gated, (local_groups, 8, 2))
     x_lo, x_hi = tl.split(x_pairs)
     amax = tl.max(tl.maximum(tl.abs(x_lo), tl.abs(x_hi)), 1)
@@ -203,13 +221,11 @@ def _head_gate_nvfp4(
     inv = tl.where(eff == 0.0, 0.0, tl.div_rn(1.0, eff))
     packed = _pack_e2m1x2(x_lo * inv[:, None], x_hi * inv[:, None])
 
-    pair_col = blk * (BLOCK_C // 2) + tl.arange(0, BLOCK_C // 2)
     tl.store(
         OutValues + row * (COLS // 2) + pair_col,
         tl.reshape(packed, (BLOCK_C // 2,)),
         mask=pair_col < (COLS // 2),
     )
-    group = blk * local_groups + tl.arange(0, local_groups)
     sf_byte = sf.to(tl.uint8, bitcast=True)
     tl.store(
         OutScales + _scale_offset(tl.program_id(0), group, groups),
@@ -221,7 +237,19 @@ def _head_gate_nvfp4(
 class PreparedHeadGateNVFP4:
     """Apply BF16 sigmoid head gating and emit swizzled NVFP4 activations in one launch."""
 
-    def __init__(self, values, gates, out_values, out_scales, global_scale, alpha, *, session=None, name=None):
+    def __init__(
+        self,
+        values,
+        gates,
+        out_values,
+        out_scales,
+        global_scale,
+        alpha,
+        *,
+        request_ids=None,
+        session=None,
+        name=None,
+    ):
         del session, name
         rows, cols = int(values.shape[0]), int(values.shape[1])
         if cols % 16 != 0:
@@ -234,9 +262,11 @@ class PreparedHeadGateNVFP4:
         self.global_scale = global_scale
         self.alpha = alpha
         self.gate_stride = int(gates.stride(0))
+        self.has_request_ids = request_ids is not None
         self.grid = (rows, triton.cdiv(cols, block_c), 1)
-        self.options = {"COLS": cols, "BLOCK_C": block_c}
-        args = (values, gates, out_values, out_scales, global_scale, self.gate_stride)
+        self.options = {"COLS": cols, "BLOCK_C": block_c, "HAS_REQ_IDS": self.has_request_ids}
+        req_arg = request_ids if self.has_request_ids else out_values
+        args = (values, gates, req_arg, out_values, out_scales, global_scale, self.gate_stride)
         self.compiled = warmup_triton(
             _head_gate_nvfp4.fn,
             args,
@@ -254,12 +284,15 @@ class PreparedHeadGateNVFP4:
         state["compiled"] = None
         return state
 
-    def __call__(self, values, gates):
+    def __call__(self, values, gates, *, request_ids=None):
         from .rms_norm import NVFP4Encoded
 
+        if self.has_request_ids and request_ids is None:
+            raise ValueError("NVFP4 head gate prepared with request_ids requires request_ids at call time")
         out_values = torch.empty(self.val_shape, dtype=torch.uint8, device=values.device)
         out_scales = torch.empty(self.sc_shape, dtype=torch.uint8, device=values.device)
-        args = (values, gates, out_values, out_scales, self.global_scale, int(gates.stride(0)))
+        req_arg = request_ids if self.has_request_ids else out_values
+        args = (values, gates, req_arg, out_values, out_scales, self.global_scale, int(gates.stride(0)))
         compiled = None if torch.compiler.is_compiling() else self.compiled
         launch_triton(_head_gate_nvfp4, compiled, args, self.grid, **self.options)
         return NVFP4Encoded(out_values, out_scales, self.alpha)

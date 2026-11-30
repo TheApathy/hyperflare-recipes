@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from functools import cached_property
+import itertools
+import weakref
 
 import torch
 from b12x.gemm.blockscaled import Weight
@@ -34,6 +36,178 @@ from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.gdn_prefill_sm103 import PreparedGdnPrefill, PrefillBuffers
 
 from .gdn_recovery import GDNRecords, PreparedRecoveredRecurrence
+
+
+_FUSED_GDN_CONTEXTS = weakref.WeakValueDictionary()
+_FUSED_GDN_HANDLES = itertools.count()
+
+
+@torch.library.custom_op(
+    "flare::fused_conv_gdn_norm_nvfp4",
+    mutates_args=("conv_state", "recurrent_state", "out_val", "out_scale"),
+)
+def _fused_conv_gdn_norm_nvfp4(
+    projected: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    z: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_weight: torch.Tensor,
+    gate_scale: torch.Tensor | None,
+    recurrent_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    conv_slots: torch.Tensor,
+    fresh: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    final_state_indices: torch.Tensor,
+    num_seqs: torch.Tensor,
+    num_tokens: torch.Tensor,
+    out_val: torch.Tensor,
+    out_scale: torch.Tensor,
+    act_global_scale: torch.Tensor,
+    handle: int,
+) -> None:
+    _FUSED_GDN_CONTEXTS[handle].run(
+        projected,
+        conv_weight,
+        conv_state,
+        a,
+        b,
+        z,
+        a_log,
+        dt_bias,
+        norm_weight,
+        gate_scale,
+        recurrent_state,
+        query_start_loc,
+        conv_slots,
+        fresh,
+        initial_state_indices,
+        final_state_indices,
+        num_seqs,
+        num_tokens,
+        out_val,
+        out_scale,
+        act_global_scale,
+    )
+
+
+@_fused_conv_gdn_norm_nvfp4.register_fake
+def _fake_fused_conv_gdn_norm_nvfp4(
+    projected,
+    conv_weight,
+    conv_state,
+    a,
+    b,
+    z,
+    a_log,
+    dt_bias,
+    norm_weight,
+    gate_scale,
+    recurrent_state,
+    query_start_loc,
+    conv_slots,
+    fresh,
+    initial_state_indices,
+    final_state_indices,
+    num_seqs,
+    num_tokens,
+    out_val,
+    out_scale,
+    act_global_scale,
+    handle,
+):
+    pass
+
+
+class _FusedConvGdnNormRunner:
+    """Invoke precompiled CuTeDSL fused conv1d + GDN + gated RMSNorm-NVFP4."""
+
+    def __init__(
+        self,
+        *,
+        prepared: object,
+        key_heads: int,
+        value_heads: int,
+        scale: float,
+        qk_eps: float,
+        norm_eps: float,
+        silu_gate: bool,
+        null_state_index: int | None,
+    ) -> None:
+        self.prepared = prepared
+        self.key_heads = int(key_heads)
+        self.value_heads = int(value_heads)
+        self.scale = float(scale)
+        self.qk_eps = float(qk_eps)
+        self.norm_eps = float(norm_eps)
+        self.silu_gate = bool(silu_gate)
+        self.null_state_index = null_state_index
+        self.handle = next(_FUSED_GDN_HANDLES)
+        _FUSED_GDN_CONTEXTS[self.handle] = self
+
+    def run(
+        self,
+        projected,
+        conv_weight,
+        conv_state,
+        a,
+        b,
+        z,
+        a_log,
+        dt_bias,
+        norm_weight,
+        gate_scale,
+        recurrent_state,
+        query_start_loc,
+        conv_slots,
+        fresh,
+        initial_state_indices,
+        final_state_indices,
+        num_seqs,
+        num_tokens,
+        out_val,
+        out_scale,
+        act_global_scale,
+    ) -> None:
+        from b12x.sequence.gdn_prefill._fused_conv_gdn_cute import launch_fused_conv_gdn_norm_nvfp4
+
+        launch_fused_conv_gdn_norm_nvfp4(
+            projected=projected,
+            conv_weight=conv_weight,
+            conv_state=conv_state,
+            a=a,
+            b=b,
+            z=z,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            norm_weight=norm_weight,
+            gate_scale=gate_scale,
+            recurrent_state=recurrent_state,
+            query_start_loc=query_start_loc,
+            conv_slots=conv_slots,
+            fresh=fresh,
+            initial_state_indices=initial_state_indices,
+            final_state_indices=final_state_indices,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            out_val=out_val,
+            out_scale=out_scale,
+            act_global_scale=act_global_scale,
+            key_heads=self.key_heads,
+            value_heads=self.value_heads,
+            scale=self.scale,
+            qk_eps=self.qk_eps,
+            norm_eps=self.norm_eps,
+            silu_gate=self.silu_gate,
+            null_state_index=self.null_state_index,
+            qk_l2norm=True,
+            round_before_silu=True,
+            prepared=self.prepared,
+        )
 
 
 @dataclass(frozen=True)
@@ -341,6 +515,8 @@ class PreparedGDN:
         from .rms_norm import NVFP4Encoded, nvfp4_scale_storage_size
 
         deterministic = bool(getattr(session, "deterministic_output", False))
+        self._deterministic = deterministic
+        self._checkpoint_export = bool(checkpoint_export)
         self.output_encoding = None
         self.output_encoding_nvfp4 = None
         self._nvfp4_act_global_scale = None
@@ -375,7 +551,7 @@ class PreparedGDN:
         self._input_nvfp4_alphas: dict[str, torch.Tensor] = {}
 
         def _maybe_input_nvfp4(key: str, weight):
-            if preencoded_nvfp4 is None or key not in ("in_proj_qkvz", "in_proj_qkv", "in_proj_z"):
+            if preencoded_nvfp4 is None or key not in ("in_proj_qkvzba", "in_proj_qkvz", "in_proj_qkv", "in_proj_z"):
                 return None
             from .linear import _NVFP4_PREFILL_ACT_GLOBAL_SCALE
 
@@ -664,6 +840,7 @@ class PreparedGDN:
         self._functional_ready = False
         self.encoding_layout = ()
         self.nvfp4_encoding_layout = None
+        self._fused_conv_gdn_runner = None
         if self.output_encoding is not None:
             from b12x.quantization import mxfp8
 
@@ -677,6 +854,45 @@ class PreparedGDN:
                 tuple(enc_scales.shape),
                 enc_alpha,
             )
+            if (
+                not getattr(self, "_deterministic", False)
+                and not getattr(self, "_checkpoint_export", False)
+                and self.mode == "prefill"
+                and self.conv_plan is not None
+                and self.recovered is None
+                and self.chunked is None
+                and self.partitions is None
+                and self.value_heads == 3 * self.key_heads
+                and self.module.norm.activation in ("silu", "sigmoid")
+                and getattr(self.module.conv1d, "bias", None) is None
+                and int(self.conv_weight.shape[1]) == 4
+            ):
+                from b12x.sequence.gdn_prefill._fused_conv_gdn_cute import compile_fused_conv_gdn_norm_nvfp4
+
+                raw_fused = compile_fused_conv_gdn_norm_nvfp4(
+                    device=self.device,
+                    key_heads=self.key_heads,
+                    value_heads=self.value_heads,
+                    a_log_dtype=self.module.A_log.dtype,
+                    dt_bias_dtype=self.module.dt_bias.dtype,
+                    norm_weight=self.module.norm.weight,
+                    state_indices_dtype=self.metadata.initial_state_indices.dtype,
+                    silu_gate=self.module.norm.activation == "silu",
+                    has_gate_scale=self._z_scale_tensor is not None,
+                    null_state_index=0,
+                    qk_l2norm=True,
+                    round_before_silu=True,
+                )
+                self._fused_conv_gdn_runner = _FusedConvGdnNormRunner(
+                    prepared=raw_fused,
+                    key_heads=self.key_heads,
+                    value_heads=self.value_heads,
+                    scale=128 ** -0.5,
+                    qk_eps=1e-6,
+                    norm_eps=self.module.norm.variance_epsilon,
+                    silu_gate=self.module.norm.activation == "silu",
+                    null_state_index=0,
+                )
         if hasattr(self, "projections"):
             for projection in self.projections.values():
                 projection.functional(session=session)
@@ -727,6 +943,38 @@ class PreparedGDN:
         state, module = self.state, self.module
         if records is not None and self.recovered is None:
             raise ValueError("GDN correction records require a prepared verification recurrence")
+        fused_runner = getattr(self, "_fused_conv_gdn_runner", None)
+        if fused_runner is not None and records is None and self.nvfp4_encoding_layout is not None:
+            from .rms_norm import NVFP4Encoded
+
+            val_shape, sc_shape, alpha = self.nvfp4_encoding_layout
+            out_val = torch.empty(val_shape, dtype=torch.uint8, device=projected.device)
+            out_scale = torch.empty(sc_shape, dtype=torch.uint8, device=projected.device)
+            _fused_conv_gdn_norm_nvfp4(
+                projected,
+                self.conv_weight,
+                state.convolution,
+                a,
+                b,
+                z,
+                module.A_log,
+                module.dt_bias,
+                module.norm.weight,
+                self._z_scale_tensor,
+                state.recurrent,
+                metadata.query_start_loc,
+                metadata.convolution_slots,
+                metadata.fresh,
+                metadata.initial_state_indices,
+                metadata.final_state_indices,
+                metadata.num_seqs,
+                metadata.num_tokens,
+                out_val,
+                out_scale,
+                self._nvfp4_act_global_scale,
+                fused_runner.handle,
+            )
+            return out_val, NVFP4Encoded(out_val, out_scale, alpha)
         convolved = torch.empty((self.tokens, module.conv_dim), dtype=torch.bfloat16, device=projected.device)
         if self.conv_plan is not None:
             gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=projected.device)
@@ -796,7 +1044,14 @@ class PreparedGDN:
 
         input_nvfp4_alphas = getattr(self, "_input_nvfp4_alphas", {})
         if self.fused_qkvzba:
-            packed = self.projections["in_proj_qkvzba"](source)
+            qkvzba_proj = self.projections["in_proj_qkvzba"]
+            alpha_val = input_nvfp4_alphas.get("in_proj_qkvzba")
+            if alpha_val is not None:
+                if encoded_nvfp4 is None:
+                    raise ValueError("GDN in_proj_qkvzba requires pre-quantized NVFP4 source")
+                packed = qkvzba_proj(encoded_nvfp4=NVFP4Encoded(encoded_nvfp4[0], encoded_nvfp4[1], alpha_val))
+            else:
+                packed = qkvzba_proj(source)
             qkvz, ba = packed.split((16384 // self.world_size, 96 // self.world_size), dim=-1)
         elif self.parallel_projections is not None:
             qkvz, ba = self.parallel_projections(source)

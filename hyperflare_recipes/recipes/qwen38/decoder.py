@@ -572,7 +572,7 @@ class PreparedDecoder:
             mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, layer_scratch.hyperconnection,
                 priming_state=layer_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
                 runtime=runtime, coordinator=coordinator)
-            attn_pre_nvfp4 = hc_nvfp4_prep if (hc_nvfp4_prep is not None and index >= 2) else None
+            attn_pre_nvfp4 = hc_nvfp4_prep
             if index % 4 == 3:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -742,13 +742,38 @@ class PreparedDecoder:
         self.embedding.functional(session=session, dynamic_inputs=True)
         hc_emit = bool(getattr(self, "_hc_emits_nvfp4", False))
         num_layers = len(self.layers)
+        def _attention_nvfp4_only(attn_obj, layer_idx: int) -> bool:
+            alphas = getattr(attn_obj, "_input_nvfp4_alphas", {})
+            if layer_idx % 4 == 3:
+                return "qkv_proj" in alphas and "indexer.index_qk_proj" in alphas
+            return bool(getattr(attn_obj, "fused_qkvzba", False)) and "in_proj_qkvzba" in alphas
+
         for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
-            attn_hc.functional(session=session, emit_nvfp4=hc_emit)
+            mix_nvfp4_only = hc_emit and index in (0, 1) and _attention_nvfp4_only(attention, index)
+            moe_nvfp4_only = (
+                hc_emit
+                and getattr(moe, "_router_nvfp4_alpha", None) is not None
+                and getattr(moe.shared, "_input_nvfp4_alpha", None) is not None
+            )
+            attn_hc.functional(
+                session=session,
+                emit_nvfp4=hc_emit,
+                write_bf16=not moe_nvfp4_only,
+                mix_nvfp4=hc_emit and index in (0, 1),
+                mix_write_bf16=not mix_nvfp4_only,
+                a4_experts=moe.experts if hc_emit else None,
+            )
             if index % 4 != 3:
                 attention.functional(session=session, dynamic_metadata=True)
             else:
                 attention.functional(session=session)
-            mlp_hc.functional(session=session, emit_nvfp4=hc_emit and 1 <= index < num_layers - 1)
+            next_emit = hc_emit and 1 <= index < num_layers - 1
+            next_nvfp4_only = next_emit and _attention_nvfp4_only(self.layers[index + 1][1], index + 1)
+            mlp_hc.functional(
+                session=session,
+                emit_nvfp4=next_emit,
+                write_bf16=not next_nvfp4_only,
+            )
             moe.functional(session=session)
         for pair in self.reductions:
             for reduction in pair:
@@ -921,8 +946,7 @@ class PreparedDecoder:
                     mixed, injection, mixed_nvfp4 = pre_mixed, pre_injection, pre_mixed_nvfp4
                     pre_mixed = pre_injection = pre_mixed_nvfp4 = None
                 else:
-                    mixed, injection = attn_hc.mix_runtime(residual, normalized)
-                    mixed_nvfp4 = None
+                    mixed, injection, mixed_nvfp4 = attn_hc.mix_runtime(residual, normalized, want_nvfp4=True)
                 if index % 4 != 3:
                     layer_records = None if records is None or index not in records.layers else records[index]
                     block = attention(mixed, encoded_nvfp4=mixed_nvfp4, records=layer_records, metadata=runtime.gdn,
@@ -931,10 +955,10 @@ class PreparedDecoder:
                     block = attention(mixed, runtime.qsa, encoded_nvfp4=mixed_nvfp4)
                 if self.reductions:
                     block = self.reductions[index][0](block)
-                residual, mixed, injection, mixed_nvfp4 = attn_hc.combine_and_mix_runtime(
-                    residual, block, injection, want_nvfp4=True
+                residual, mixed, injection, mixed_nvfp4, a4_encoded = attn_hc.combine_and_mix_runtime(
+                    residual, block, injection, want_nvfp4=True, want_a4=True, inplace=True
                 )
-                block = moe(mixed, encoded_nvfp4=mixed_nvfp4)
+                block = moe(mixed, encoded_nvfp4=mixed_nvfp4, prequant_a4=a4_encoded)
                 if self.reductions:
                     block = self.reductions[index][1](block)
                 if index == 0 or (not self.sample and index + 1 == len(self.layers)):
@@ -942,7 +966,7 @@ class PreparedDecoder:
                     normalized = None
                 else:
                     residual, pre_mixed, pre_injection, pre_mixed_nvfp4 = mlp_hc.combine_and_mix_runtime(
-                        residual, block, injection, want_nvfp4=True
+                        residual, block, injection, want_nvfp4=True, inplace=True
                     )
                     normalized = None
                 if self.layer_outputs is not None:

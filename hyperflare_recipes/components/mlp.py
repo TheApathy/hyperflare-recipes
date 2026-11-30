@@ -27,12 +27,16 @@ _SWIGLU_NVFP4_CONFIG = triton.Config({}, num_warps=4)
 @triton.jit
 def _swiglu_nvfp4_kernel(
     GateUp,
+    SharedGate,
     OutValues,
     OutScales,
     GlobalScale,
     WIDTH: tl.constexpr,
     BLOCK_C: tl.constexpr,
     ROUND_SILU: tl.constexpr,
+    HAS_SHARED_GATE: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
+    GATE_SCALE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     blk = tl.program_id(1)
@@ -45,6 +49,10 @@ def _swiglu_nvfp4_kernel(
     if ROUND_SILU:
         silu = silu.to(tl.bfloat16).to(tl.float32)
     act = (silu * up).to(tl.bfloat16).to(tl.float32)
+    if HAS_SHARED_GATE:
+        g_logit = tl.load(SharedGate + row * GATE_STRIDE).to(tl.float32) * GATE_SCALE
+        sig = tl.sigmoid(g_logit).to(tl.bfloat16).to(tl.float32)
+        act = (act * sig).to(tl.bfloat16).to(tl.float32)
 
     groups: tl.constexpr = WIDTH // 16
     local_groups: tl.constexpr = BLOCK_C // 16
@@ -75,7 +83,19 @@ def _swiglu_nvfp4_kernel(
 class _PreparedSwiGLUNVFP4:
     """Fused SwiGLU activation and swizzled NVFP4 quantization for down_proj."""
 
-    def __init__(self, gate_up, out_values, out_scales, global_scale, alpha, *, width, round_silu):
+    def __init__(
+        self,
+        gate_up,
+        out_values,
+        out_scales,
+        global_scale,
+        alpha,
+        *,
+        width,
+        round_silu,
+        shared_gate_example=None,
+        shared_gate_scale: float = 1.0,
+    ):
         rows = int(gate_up.shape[0])
         block_c = min(512, max(128, triton.next_power_of_2(width)))
         # Ensure BLOCK_C divides WIDTH or masks cleanly with multiple-of-16 width.
@@ -85,9 +105,19 @@ class _PreparedSwiGLUNVFP4:
         self.sc_shape = tuple(out_scales.shape)
         self.global_scale = global_scale
         self.alpha = alpha
+        self.has_shared_gate = shared_gate_example is not None
+        self.gate_stride = int(shared_gate_example.stride(0)) if self.has_shared_gate else 1
         self.grid = (rows, triton.cdiv(width, block_c), 1)
-        self.options = {"WIDTH": int(width), "BLOCK_C": int(block_c), "ROUND_SILU": bool(round_silu)}
-        args = (gate_up, out_values, out_scales, global_scale)
+        self.options = {
+            "WIDTH": int(width),
+            "BLOCK_C": int(block_c),
+            "ROUND_SILU": bool(round_silu),
+            "HAS_SHARED_GATE": bool(self.has_shared_gate),
+            "GATE_STRIDE": int(self.gate_stride),
+            "GATE_SCALE": float(shared_gate_scale),
+        }
+        gate_arg = shared_gate_example if self.has_shared_gate else gate_up
+        args = (gate_up, gate_arg, out_values, out_scales, global_scale)
         self.compiled = warmup_triton(
             _swiglu_nvfp4_kernel.fn,
             args,
@@ -101,14 +131,20 @@ class _PreparedSwiGLUNVFP4:
         state["compiled"] = None
         return state
 
-    def __call__(self, gate_up, *, out_values=None, out_scales=None):
+    def __call__(self, gate_up, *, out_values=None, out_scales=None, shared_gate=None):
         from .rms_norm import NVFP4Encoded
 
         if out_values is None:
             out_values = torch.empty(self.val_shape, dtype=torch.uint8, device=gate_up.device)
         if out_scales is None:
             out_scales = torch.empty(self.sc_shape, dtype=torch.uint8, device=gate_up.device)
-        args = (gate_up, out_values, out_scales, self.global_scale)
+        if self.has_shared_gate:
+            if shared_gate is None:
+                raise ValueError("shared_gate is required when SwiGLU NVFP4 fuses shared expert gating")
+            gate_arg = shared_gate
+        else:
+            gate_arg = gate_up
+        args = (gate_up, gate_arg, out_values, out_scales, self.global_scale)
         compiled = None if torch.compiler.is_compiling() else self.compiled
         launch_triton(_swiglu_nvfp4_kernel, compiled, args, self.grid, **self.options)
         return NVFP4Encoded(out_values, out_scales, self.alpha)
@@ -145,7 +181,8 @@ class PreparedMLP:
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
                  activation_mode="auto", gate_up_bias=None, down_bias=None, clamp_after_silu=False,
-                 swiglu_alpha=1., swiglu_beta=0., encoded=None, encoded_nvfp4=None):
+                 swiglu_alpha=1., swiglu_beta=0., encoded=None, encoded_nvfp4=None,
+                 shared_gate_example=None, shared_gate_scale: float = 1.0):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
         if source.ndim != 2 or intermediate.ndim != 2:
@@ -215,11 +252,14 @@ class PreparedMLP:
                                               preencoded_nvfp4=enc_nvfp4)
             self.swiglu_nvfp4 = _PreparedSwiGLUNVFP4(
                 gate_up, val_buf, sc_buf, weights.down.activation_global_scale, alpha_val,
-                width=width, round_silu=round_silu,
+                width=width, round_silu=round_silu, shared_gate_example=shared_gate_example,
+                shared_gate_scale=shared_gate_scale,
             )
+            self.fuses_shared_gate = bool(self.swiglu_nvfp4.has_shared_gate)
             self._swiglu_nvfp4_bufs = (val_buf, sc_buf)
             self.activation_plan = None
         else:
+            self.fuses_shared_gate = False
             self.down_projection = projection(intermediate, weights.down, output, "down", down_bias)
             self.activation_plan = hyperconnection.plan(
                 hyperconnection.Caps(device=source.device, max_tokens=tokens, hidden_size=width),
@@ -248,7 +288,7 @@ class PreparedMLP:
             self._swiglu_nvfp4_bufs = None
         return self
 
-    def __call__(self, source, *, encoded_bases=None, encoded_nvfp4=None):
+    def __call__(self, source, *, encoded_bases=None, encoded_nvfp4=None, shared_gate=None):
         up_kwargs = {}
         if encoded_bases is not None:
             up_kwargs["encoded_bases"] = encoded_bases
@@ -261,7 +301,7 @@ class PreparedMLP:
             _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
             gate_up = self.up_projection(source_for_up, **up_kwargs)
             if self.swiglu_nvfp4 is not None:
-                enc = self.swiglu_nvfp4(gate_up)
+                enc = self.swiglu_nvfp4(gate_up, shared_gate=shared_gate)
                 return self.down_projection(encoded_nvfp4=enc)
             intermediate = torch.empty_strided(intermediate_shape, intermediate_stride, dtype=intermediate_dtype,
                                                device=source.device)
@@ -272,7 +312,7 @@ class PreparedMLP:
         self.up_projection(source_for_up, **up_kwargs)
         if self.swiglu_nvfp4 is not None:
             val_buf, sc_buf = self._swiglu_nvfp4_bufs
-            enc = self.swiglu_nvfp4(self.gate_up, out_values=val_buf, out_scales=sc_buf)
+            enc = self.swiglu_nvfp4(self.gate_up, out_values=val_buf, out_scales=sc_buf, shared_gate=shared_gate)
             return self.down_projection(encoded_nvfp4=enc)
         hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
                                   round_silu=self.round_silu, out=self.intermediate,

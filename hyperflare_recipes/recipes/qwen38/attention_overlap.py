@@ -18,8 +18,10 @@ _MUTABLE_BINDING_FIELDS = (
     "compressed_k_cache", "raw_k_ring", "raw_logical_positions",
     "raw_rope_positions", "raw_interval_start_positions", "output", "selected_positions",
 )
+_MUTABLE_BINDING_FIELDS_NVFP4 = _MUTABLE_BINDING_FIELDS + ("out_nvfp4_val", "out_nvfp4_scale")
 _DYNAMIC_FIELDS = ("query", "index_query", "raw_index_key", "request_ids", "query_positions",
                    "rope_positions", "sequence_lengths", "query_start_loc", "num_accepted_tokens", "is_prefilling")
+_DYNAMIC_FIELDS_GATE = _DYNAMIC_FIELDS + ("output_gate",)
 
 
 @torch.library.custom_op("flare::parallel_qsa", mutates_args=("writes", "workspace"))
@@ -36,23 +38,26 @@ def _fake_parallel_qsa(source, reads, writes, workspace, handle):
 class FunctionalQSA:
     def __init__(self, attention):
         self.plan = attention.plan
-        self.read_names = tuple(name for name in attention.binding_kwargs if name not in _MUTABLE_BINDING_FIELDS)
+        self.fused_gate_nvfp4 = bool(getattr(attention, "fused_qsa_gate_nvfp4", False))
+        self.write_names = _MUTABLE_BINDING_FIELDS_NVFP4 if self.fused_gate_nvfp4 else _MUTABLE_BINDING_FIELDS
+        self.dynamic_names = _DYNAMIC_FIELDS_GATE if self.fused_gate_nvfp4 else _DYNAMIC_FIELDS
+        self.read_names = tuple(name for name in attention.binding_kwargs if name not in self.write_names)
         self.cache_only = attention.cache_only
         self.selection_only = attention.sparse is not None
         self.handle = next(_HANDLES)
         _CONTEXTS[self.handle] = self
 
     def __call__(self, source, bindings, dynamic, workspace):
-        reads = [bindings[name] for name in self.read_names] + [dynamic[name] for name in _DYNAMIC_FIELDS]
-        writes = [bindings[name] for name in _MUTABLE_BINDING_FIELDS]
+        reads = [bindings[name] for name in self.read_names] + [dynamic[name] for name in self.dynamic_names]
+        writes = [bindings[name] for name in self.write_names]
         _parallel_qsa(source, reads, writes, workspace, self.handle)
 
     def run(self, reads, writes, workspace):
         count = len(self.read_names)
         bindings = dict(zip(self.read_names, reads[:count], strict=True))
-        bindings.update(zip(_MUTABLE_BINDING_FIELDS, writes, strict=True))
+        bindings.update(zip(self.write_names, writes, strict=True))
         binding = qsa.bind(self.plan, scratch=workspace, **bindings)
-        qsa.run(binding, **dict(zip(_DYNAMIC_FIELDS, reads[count:], strict=True)),
+        qsa.run(binding, **dict(zip(self.dynamic_names, reads[count:], strict=True)),
                 selection_only=self.selection_only, cache_only=self.cache_only)
 
 

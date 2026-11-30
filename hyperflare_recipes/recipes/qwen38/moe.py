@@ -6,18 +6,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from weakref import finalize as weak_finalize, ref as weak_ref
 
 import torch
+import triton
 from b12x.gemm import blockscaled
 from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import (
+    _NVFP4_PREFILL_ACT_GLOBAL_SCALE,
+    QuantizedProjection,
+    UnquantizedProjection,
+)
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.rms_norm import NVFP4Encoded, nvfp4_scale_storage_size
 from hyperflare_recipes.components.shared_expert_gate import PreparedSharedExpertGate
 from hyperflare_recipes.components.weights import MLPWeights
 from .checkpoint_schema import TEXT_PREFIX
@@ -30,6 +36,7 @@ from .weights import QwenWeightLoader
 from ignition.preparation.rebuild_manifest import weight_container
 
 _PACKED_ROUTER_GATE_CACHE: dict[int, tuple[object, torch.Tensor]] = {}
+_PACKED_ROUTER_GATE_NVFP4_CACHE: dict[int, tuple[object, object, torch.Tensor]] = {}
 _PACKED_LOGITS_SCRATCH_CACHE: dict[int, tuple[object, torch.Tensor]] = {}
 
 
@@ -57,6 +64,65 @@ def _packed_router_and_shared_gate(router: torch.Tensor, shared_gate: torch.Tens
     _PACKED_ROUTER_GATE_CACHE[key] = (weak_ref(router), packed)
     weak_finalize(router, _PACKED_ROUTER_GATE_CACHE.pop, key, None)
     return packed
+
+
+_ROUTER_NVFP4_WEIGHT_GSCALE = 64.0
+_ROUTER_NVFP4_LOGITS_SCALE = 1.0 / (_NVFP4_PREFILL_ACT_GLOBAL_SCALE * _ROUTER_NVFP4_WEIGHT_GSCALE)
+
+
+def _packed_router_and_shared_gate_nvfp4(router: torch.Tensor, shared_gate: torch.Tensor):
+    from b12x.gemm.blockscaled._a16 import pack_nvfp4_weight
+    from b12x.gemm.blockscaled._quantize import _quantize as _quantize_nvfp4_kernel
+
+    key = id(router)
+    entry = _PACKED_ROUTER_GATE_NVFP4_CACHE.get(key)
+    if entry is not None and entry[0]() is router and entry[1].values.device == router.device:
+        return entry[1], entry[2]
+    packed = _packed_router_and_shared_gate(router, shared_gate)
+    n, k = packed.shape
+    device = packed.device
+    w_gs = _ROUTER_NVFP4_WEIGHT_GSCALE
+    val_buf = torch.empty((n, k // 2), dtype=torch.uint8, device=device)
+    sf_buf = torch.zeros((nvfp4_scale_storage_size(n, k),), dtype=torch.uint8, device=device)
+    quant_gs_t = torch.tensor([w_gs], dtype=torch.float32, device=device)
+    # Use unit-alpha (w_gs_unit * act_gs == 1.0) so b12x selects the cuBLASLt NVFP4
+    # backend; exact power-of-2 output scale (1 / (4 * 64) = 2^-8) is folded into
+    # route_topk and SwiGLU shared-gate fusion at zero extra memory traffic.
+    w_gs_unit_t = persistent_copy(
+        torch.tensor([1.0 / _NVFP4_PREFILL_ACT_GLOBAL_SCALE], dtype=torch.float32, device=device)
+    )
+    act_gs_t = persistent_copy(
+        torch.tensor([_NVFP4_PREFILL_ACT_GLOBAL_SCALE], dtype=torch.float32, device=device)
+    )
+    alpha_val = persistent_copy(torch.ones((1,), dtype=torch.float32, device=device))
+    alpha_dummy = torch.empty((1,), dtype=torch.float32, device=device)
+    _quantize_nvfp4_kernel[(((n + 127) // 128) * 128, triton.cdiv(k // 16, 128))](
+        packed.contiguous(),
+        val_buf,
+        sf_buf,
+        quant_gs_t,
+        quant_gs_t,
+        alpha_dummy,
+        n,
+        INPUT_K=k,
+        K=k,
+        FP4=True,
+        GROUP=16,
+        CHUNKS=128,
+        RECIPROCAL=False,
+        num_warps=4,
+    )
+    val = persistent_copy(val_buf)
+    sf = persistent_copy(sf_buf)
+    for tensor in (val, sf, w_gs_unit_t, act_gs_t, alpha_val):
+        record_numeric_tensor(tensor)
+    weight = replace(
+        pack_nvfp4_weight(val, sf, w_gs_unit_t, global_scale_kind="reciprocal"),
+        activation_global_scale=act_gs_t,
+    )
+    _PACKED_ROUTER_GATE_NVFP4_CACHE[key] = (weak_ref(router), weight, alpha_val)
+    weak_finalize(router, _PACKED_ROUTER_GATE_NVFP4_CACHE.pop, key, None)
+    return weight, alpha_val
 
 
 @weight_container(('gate_up', 'down', 'gate'))
@@ -169,7 +235,9 @@ class PreparedSharedExpert(PreparedMLP):
                  scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None,
                  routed_output: torch.Tensor | None = None, combined_output: torch.Tensor | None = None,
                  gate_logits_override: torch.Tensor | None = None,
-                 preencoded_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None):
+                 preencoded_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None,
+                 fuse_shared_gate: torch.Tensor | None = None,
+                 fuse_shared_gate_scale: float = 1.0):
         if source.ndim != 2 or source.shape[1] != 2560 or source.dtype != torch.bfloat16:
             raise ValueError("shared expert input must be BF16 [tokens, 2560]")
         def geometry(weight):
@@ -216,7 +284,8 @@ class PreparedSharedExpert(PreparedMLP):
                 enc_up = NVFP4Encoded(val_buf, sc_buf, alpha_val)
         super().__init__(source, MLPWeights(weights.gate_up, weights.down), self.gate_up,
             self.intermediate, self.projected, session=session, name=name,
-            workspace=projection_workspace, activation_mode="auto", encoded_nvfp4=enc_up)
+            workspace=projection_workspace, activation_mode="auto", encoded_nvfp4=enc_up,
+            shared_gate_example=fuse_shared_gate, shared_gate_scale=fuse_shared_gate_scale)
         self.output = scratch.output
         if gate_logits_override is None:
             self.gate_projection = UnquantizedProjection(source, weights.gate, self.gate_logits,
@@ -250,16 +319,14 @@ class PreparedSharedExpert(PreparedMLP):
         self.scratch = self.gate_logits = self.projected = None
         return self
 
-    def project_runtime(self, source, *, encoded_nvfp4=None):
+    def project_runtime(self, source, *, encoded_nvfp4=None, shared_gate=None):
         if self._input_nvfp4_alpha is not None:
-            from hyperflare_recipes.components.rms_norm import NVFP4Encoded
-
             if encoded_nvfp4 is None:
                 raise ValueError("shared expert gate_up requires pre-quantized NVFP4 source")
             enc = NVFP4Encoded(encoded_nvfp4[0], encoded_nvfp4[1], self._input_nvfp4_alpha)
-            projected = super().__call__(source, encoded_nvfp4=enc)
+            projected = super().__call__(source, encoded_nvfp4=enc, shared_gate=shared_gate)
         else:
-            projected = super().__call__(source)
+            projected = super().__call__(source, shared_gate=shared_gate)
         gate = None if self.gate_projection is None else self.gate_projection(source)
         return projected, gate
 
@@ -308,22 +375,50 @@ class PreparedQwenMoe:
             and source.device.type == "cuda"
             and not getattr(session, "deterministic_output", False)
         )
+        self._router_nvfp4_alpha = None
+        router_logits_scale = 1.0
         if self._packed_router_gate:
-            packed_weight = _packed_router_and_shared_gate(weights.router, weights.shared.gate)
             packed_logits = _shared_packed_logits(self.router_logits)
-            self.router_projection = UnquantizedProjection(source, packed_weight, packed_logits,
-                session=session, name=f"{name}.router")
-            self.routing = PreparedRouter(packed_logits[:, :512], self.router, session=session, name=f"{name}.route_topk")
+            use_nvfp4_router = (
+                preencoded_nvfp4 is not None
+                and source.shape[0] % 128 == 0
+                and torch.cuda.get_device_capability(source.device) in ((12, 0), (12, 1))
+            )
+            if use_nvfp4_router:
+                packed_nvfp4, router_alpha = _packed_router_and_shared_gate_nvfp4(weights.router, weights.shared.gate)
+                enc_router = NVFP4Encoded(preencoded_nvfp4[0], preencoded_nvfp4[1], router_alpha)
+                self.router_projection = QuantizedProjection(
+                    source,
+                    packed_nvfp4,
+                    packed_logits,
+                    session=session,
+                    name=f"{name}.router",
+                    workspace=projection_workspace,
+                    activation_mode="auto",
+                    encoded_nvfp4=enc_router,
+                )
+                self._router_nvfp4_alpha = router_alpha
+                router_logits_scale = _ROUTER_NVFP4_LOGITS_SCALE
+            else:
+                packed_weight = _packed_router_and_shared_gate(weights.router, weights.shared.gate)
+                self.router_projection = UnquantizedProjection(source, packed_weight, packed_logits,
+                    session=session, name=f"{name}.router")
+            self.routing = PreparedRouter(
+                packed_logits[:, :512], self.router, session=session,
+                name=f"{name}.route_topk", logits_scale=router_logits_scale,
+            )
             gate_override = packed_logits[:, 512:513]
         else:
             self.router_projection = UnquantizedProjection(source, weights.router, self.router_logits,
                 session=session, name=f"{name}.router")
             self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk")
             gate_override = None
+        fuse_gate = gate_override if (self._packed_router_gate and weights.experts_a4_prefill) else None
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace,
             routed_output=self.routed_output, combined_output=self.output,
-            gate_logits_override=gate_override, preencoded_nvfp4=preencoded_nvfp4)
+            gate_logits_override=gate_override, preencoded_nvfp4=preencoded_nvfp4,
+            fuse_shared_gate=fuse_gate, fuse_shared_gate_scale=router_logits_scale)
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill)
@@ -352,20 +447,40 @@ class PreparedQwenMoe:
         self.routed_output = self.output = None
         return self
 
-    def _functional(self, source, *, encoded_nvfp4=None):
-        if self.concurrent_shared is None:
-            if encoded_nvfp4 is not None:
-                projected, gate = self.shared.project_runtime(source, encoded_nvfp4=encoded_nvfp4)
+    def _functional(self, source, *, encoded_nvfp4=None, prequant_a4=None):
+        fuses_gate = getattr(self.shared, "fuses_shared_gate", False)
+        if getattr(self, "_packed_router_gate", False) and self.concurrent_shared is None:
+            if self._router_nvfp4_alpha is not None:
+                if encoded_nvfp4 is None:
+                    raise ValueError("NVFP4 router projection requires pre-quantized NVFP4 source")
+                enc_router = NVFP4Encoded(encoded_nvfp4[0], encoded_nvfp4[1], self._router_nvfp4_alpha)
+                packed = self.router_projection(encoded_nvfp4=enc_router)
             else:
-                projected, gate = self.shared.project_runtime(source)
-        else:
-            pending = self.concurrent_shared.start(source)
-        if getattr(self, "_packed_router_gate", False):
-            packed = self.router_projection(source)
+                packed = self.router_projection(source)
             logits = packed[:, :512]
             gate = packed[:, 512:513]
+            if encoded_nvfp4 is not None:
+                projected, _ = self.shared.project_runtime(
+                    source, encoded_nvfp4=encoded_nvfp4, shared_gate=gate if fuses_gate else None,
+                )
+            else:
+                projected, _ = self.shared.project_runtime(
+                    source, shared_gate=gate if fuses_gate else None,
+                )
         else:
-            logits = self.router_projection(source)
+            if self.concurrent_shared is None:
+                if encoded_nvfp4 is not None:
+                    projected, gate = self.shared.project_runtime(source, encoded_nvfp4=encoded_nvfp4)
+                else:
+                    projected, gate = self.shared.project_runtime(source)
+            else:
+                pending = self.concurrent_shared.start(source)
+            if getattr(self, "_packed_router_gate", False):
+                packed = self.router_projection(source)
+                logits = packed[:, :512]
+                gate = packed[:, 512:513]
+            else:
+                logits = self.router_projection(source)
         routes = self.routing(logits)
         if getattr(self.experts, "reduces_into_shared", False):
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
@@ -375,13 +490,23 @@ class PreparedQwenMoe:
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
         if getattr(self.experts, "accepts_a4_init_shared", False) and self.concurrent_shared is None:
+            a4_q = a4_sf = None
+            if prequant_a4 is not None and getattr(self.experts, "accepts_a4_prequant", False):
+                a4_q, a4_sf = prequant_a4
+            if fuses_gate:
+                return self.experts(source, routes.ids, routes.weights,
+                                    output_init=projected,
+                                    prequant_a_values=a4_q, prequant_a_scales=a4_sf)
             return self.experts(source, routes.ids, routes.weights,
-                                shared_projected=projected, shared_gate=gate)
+                                shared_projected=projected, shared_gate=gate,
+                                prequant_a_values=a4_q, prequant_a_scales=a4_sf)
         routed = self.experts(source, routes.ids, routes.weights)
+        if fuses_gate and self.concurrent_shared is None:
+            return projected + routed
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
         return self.shared.finish_runtime(projected, gate, routed)
 
-    def __call__(self, source: torch.Tensor, *, encoded_nvfp4=None) -> torch.Tensor:
-        return self._functional(source, encoded_nvfp4=encoded_nvfp4)
+    def __call__(self, source: torch.Tensor, *, encoded_nvfp4=None, prequant_a4=None) -> torch.Tensor:
+        return self._functional(source, encoded_nvfp4=encoded_nvfp4, prequant_a4=prequant_a4)

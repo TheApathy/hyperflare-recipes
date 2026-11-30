@@ -36,6 +36,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 _COMBINE_MIX_CONTEXTS = weakref.WeakValueDictionary()
 _COMBINE_MIX_FP8_CONTEXTS = weakref.WeakValueDictionary()
 _COMBINE_MIX_NVFP4_CONTEXTS = weakref.WeakValueDictionary()
+_MIX_NVFP4_CONTEXTS = weakref.WeakValueDictionary()
 _COMBINE_MIX_HANDLES = itertools.count()
 _L2_TILE_CHUNK_TOKENS = 1024
 _L2_FP8_TILE_CHUNK_TOKENS = 2048
@@ -193,6 +194,8 @@ def _fake_hc_combine_and_mix_fp8(
         "mixed",
         "mixed_q",
         "mixed_sf",
+        "a4_q",
+        "a4_sf",
         "next_injection",
         "norm_val_tile",
         "norm_sf_tile",
@@ -209,12 +212,15 @@ def _hc_combine_and_mix_nvfp4(
     down_val: torch.Tensor,
     down_sf: torch.Tensor,
     act_gscale: torch.Tensor,
+    a4_gscale: torch.Tensor,
     gate_fp8: torch.Tensor,
     gate_scale: torch.Tensor,
     combined: torch.Tensor,
     mixed: torch.Tensor,
     mixed_q: torch.Tensor,
     mixed_sf: torch.Tensor,
+    a4_q: torch.Tensor,
+    a4_sf: torch.Tensor,
     next_injection: torch.Tensor,
     norm_val_tile: torch.Tensor,
     norm_sf_tile: torch.Tensor,
@@ -231,12 +237,15 @@ def _hc_combine_and_mix_nvfp4(
         down_val,
         down_sf,
         act_gscale,
+        a4_gscale,
         gate_fp8,
         gate_scale,
         combined,
         mixed,
         mixed_q,
         mixed_sf,
+        a4_q,
+        a4_sf,
         next_injection,
         norm_val_tile,
         norm_sf_tile,
@@ -255,9 +264,183 @@ def _fake_hc_combine_and_mix_nvfp4(
     down_val,
     down_sf,
     act_gscale,
+    a4_gscale,
     gate_fp8,
     gate_scale,
     combined,
+    mixed,
+    mixed_q,
+    mixed_sf,
+    a4_q,
+    a4_sf,
+    next_injection,
+    norm_val_tile,
+    norm_sf_tile,
+    projected_tile,
+    bottleneck_fp8_tile,
+    bottleneck_scale_tile,
+    handle,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::qwen38_hc_combine_and_mix_nvfp4_inplace",
+    mutates_args=(
+        "residual",
+        "mixed",
+        "mixed_q",
+        "mixed_sf",
+        "a4_q",
+        "a4_sf",
+        "next_injection",
+        "norm_val_tile",
+        "norm_sf_tile",
+        "projected_tile",
+        "bottleneck_fp8_tile",
+        "bottleneck_scale_tile",
+    ),
+)
+def _hc_combine_and_mix_nvfp4_inplace(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_val: torch.Tensor,
+    down_sf: torch.Tensor,
+    act_gscale: torch.Tensor,
+    a4_gscale: torch.Tensor,
+    gate_fp8: torch.Tensor,
+    gate_scale: torch.Tensor,
+    mixed: torch.Tensor,
+    mixed_q: torch.Tensor,
+    mixed_sf: torch.Tensor,
+    a4_q: torch.Tensor,
+    a4_sf: torch.Tensor,
+    next_injection: torch.Tensor,
+    norm_val_tile: torch.Tensor,
+    norm_sf_tile: torch.Tensor,
+    projected_tile: torch.Tensor,
+    bottleneck_fp8_tile: torch.Tensor,
+    bottleneck_scale_tile: torch.Tensor,
+    handle: int,
+) -> None:
+    _COMBINE_MIX_NVFP4_CONTEXTS[handle].run(
+        residual,
+        block_output,
+        injection,
+        norm_gain,
+        down_val,
+        down_sf,
+        act_gscale,
+        a4_gscale,
+        gate_fp8,
+        gate_scale,
+        residual,
+        mixed,
+        mixed_q,
+        mixed_sf,
+        a4_q,
+        a4_sf,
+        next_injection,
+        norm_val_tile,
+        norm_sf_tile,
+        projected_tile,
+        bottleneck_fp8_tile,
+        bottleneck_scale_tile,
+    )
+
+
+@_hc_combine_and_mix_nvfp4_inplace.register_fake
+def _fake_hc_combine_and_mix_nvfp4_inplace(
+    residual,
+    block_output,
+    injection,
+    norm_gain,
+    down_val,
+    down_sf,
+    act_gscale,
+    a4_gscale,
+    gate_fp8,
+    gate_scale,
+    mixed,
+    mixed_q,
+    mixed_sf,
+    a4_q,
+    a4_sf,
+    next_injection,
+    norm_val_tile,
+    norm_sf_tile,
+    projected_tile,
+    bottleneck_fp8_tile,
+    bottleneck_scale_tile,
+    handle,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::qwen38_hc_mix_nvfp4",
+    mutates_args=(
+        "mixed",
+        "mixed_q",
+        "mixed_sf",
+        "next_injection",
+        "norm_val_tile",
+        "norm_sf_tile",
+        "projected_tile",
+        "bottleneck_fp8_tile",
+        "bottleneck_scale_tile",
+    ),
+)
+def _hc_mix_nvfp4(
+    residual: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_val: torch.Tensor,
+    down_sf: torch.Tensor,
+    act_gscale: torch.Tensor,
+    gate_fp8: torch.Tensor,
+    gate_scale: torch.Tensor,
+    mixed: torch.Tensor,
+    mixed_q: torch.Tensor,
+    mixed_sf: torch.Tensor,
+    next_injection: torch.Tensor,
+    norm_val_tile: torch.Tensor,
+    norm_sf_tile: torch.Tensor,
+    projected_tile: torch.Tensor,
+    bottleneck_fp8_tile: torch.Tensor,
+    bottleneck_scale_tile: torch.Tensor,
+    handle: int,
+) -> None:
+    _MIX_NVFP4_CONTEXTS[handle].run(
+        residual,
+        norm_gain,
+        down_val,
+        down_sf,
+        act_gscale,
+        gate_fp8,
+        gate_scale,
+        mixed,
+        mixed_q,
+        mixed_sf,
+        next_injection,
+        norm_val_tile,
+        norm_sf_tile,
+        projected_tile,
+        bottleneck_fp8_tile,
+        bottleneck_scale_tile,
+    )
+
+
+@_hc_mix_nvfp4.register_fake
+def _fake_hc_mix_nvfp4(
+    residual,
+    norm_gain,
+    down_val,
+    down_sf,
+    act_gscale,
+    gate_fp8,
+    gate_scale,
     mixed,
     mixed_q,
     mixed_sf,
@@ -335,6 +518,8 @@ class _CombineAndMixNVFP4Runner:
         *,
         norm_act_gscale: float,
         emit_nvfp4: bool,
+        write_bf16: bool = True,
+        emit_a4: bool = False,
     ) -> None:
         following = mixer.following
         self.eps = float(following.eps)
@@ -344,6 +529,8 @@ class _CombineAndMixNVFP4Runner:
         self.chunk_tokens = int(chunk_tokens)
         self.norm_act_gscale = float(norm_act_gscale)
         self.emit_nvfp4 = bool(emit_nvfp4)
+        self.emit_a4 = bool(emit_a4)
+        self.write_bf16 = bool(write_bf16) or not (self.emit_nvfp4 or self.emit_a4)
         self.handle = next(_COMBINE_MIX_HANDLES)
         _COMBINE_MIX_NVFP4_CONTEXTS[self.handle] = self
 
@@ -354,6 +541,7 @@ class _CombineAndMixNVFP4Runner:
         down_val: torch.Tensor,
         down_sf: torch.Tensor,
         act_gscale: torch.Tensor,
+        a4_gscale: torch.Tensor,
         gate_fp8: torch.Tensor,
         gate_scale: torch.Tensor,
     ) -> None:
@@ -362,6 +550,8 @@ class _CombineAndMixNVFP4Runner:
             self.chunk_tokens,
             self.has_injection,
             self.emit_nvfp4,
+            self.emit_a4,
+            self.write_bf16,
             self.norm_act_gscale,
             int(down_val.shape[0]),
             self.lowrank,
@@ -373,13 +563,15 @@ class _CombineAndMixNVFP4Runner:
         blk = torch.zeros((chunk, 2560), dtype=torch.bfloat16, device=device)
         inj = torch.zeros((chunk, 4), dtype=torch.bfloat16, device=device)
         comb = torch.empty_like(res)
-        mixed = torch.empty((chunk, 2560), dtype=torch.bfloat16, device=device)
+        mixed = torch.empty((chunk if self.write_bf16 else 1, 2560), dtype=torch.bfloat16, device=device)
         mixed_q = torch.empty((chunk if self.emit_nvfp4 else 1, 1280), dtype=torch.uint8, device=device)
         mixed_sf = torch.empty(
             (nvfp4_scale_storage_size(chunk, 2560) if self.emit_nvfp4 else 1,),
             dtype=torch.uint8,
             device=device,
         )
+        a4_q = torch.empty((chunk if self.emit_a4 else 1, 1280), dtype=torch.uint8, device=device)
+        a4_sf = torch.empty((chunk if self.emit_a4 else 1, 160), dtype=torch.uint8, device=device)
         next_inj = torch.empty((chunk if self.has_injection else 1, 4), dtype=torch.bfloat16, device=device)
         norm_val = torch.empty((chunk, 5120), dtype=torch.uint8, device=device)
         norm_sf = torch.empty((nvfp4_scale_storage_size(chunk, 10240),), dtype=torch.uint8, device=device)
@@ -388,8 +580,8 @@ class _CombineAndMixNVFP4Runner:
         bt_scale = torch.empty((chunk,), dtype=torch.float32, device=device)
         self._run_slice(
             res, blk, inj, norm_gain,
-            down_val, down_sf, act_gscale, gate_fp8, gate_scale,
-            comb, mixed, mixed_q, mixed_sf, next_inj,
+            down_val, down_sf, act_gscale, a4_gscale, gate_fp8, gate_scale,
+            comb, mixed, mixed_q, mixed_sf, a4_q, a4_sf, next_inj,
             norm_val, norm_sf, projected, bt_fp8, bt_scale, 0,
         )
         _NVFP4_WARMED_KEYS.add(key)
@@ -403,12 +595,15 @@ class _CombineAndMixNVFP4Runner:
         down_val: torch.Tensor,
         down_sf: torch.Tensor,
         act_gscale: torch.Tensor,
+        a4_gscale: torch.Tensor,
         gate_fp8: torch.Tensor,
         gate_scale: torch.Tensor,
         combined: torch.Tensor,
         mixed: torch.Tensor,
         mixed_q: torch.Tensor,
         mixed_sf: torch.Tensor,
+        a4_q: torch.Tensor,
+        a4_sf: torch.Tensor,
         next_injection: torch.Tensor,
         norm_val_tile: torch.Tensor,
         norm_sf_tile: torch.Tensor,
@@ -470,6 +665,9 @@ class _CombineAndMixNVFP4Runner:
             mixed_q,
             mixed_sf,
             act_gscale,
+            a4_q,
+            a4_sf,
+            a4_gscale,
             chunk,
             row_offset,
             H=2560,
@@ -480,6 +678,9 @@ class _CombineAndMixNVFP4Runner:
             BK=64,
             NORM_INV_GSCALE=1.0 / self.norm_act_gscale,
             EMIT_NVFP4=self.emit_nvfp4,
+            GROUP_M=4,
+            WRITE_BF16=self.write_bf16,
+            EMIT_A4=self.emit_a4,
             num_warps=4,
             num_stages=3,
         )
@@ -493,12 +694,15 @@ class _CombineAndMixNVFP4Runner:
         down_val: torch.Tensor,
         down_sf: torch.Tensor,
         act_gscale: torch.Tensor,
+        a4_gscale: torch.Tensor,
         gate_fp8: torch.Tensor,
         gate_scale: torch.Tensor,
         combined: torch.Tensor,
         mixed: torch.Tensor,
         mixed_q: torch.Tensor,
         mixed_sf: torch.Tensor,
+        a4_q: torch.Tensor,
+        a4_sf: torch.Tensor,
         next_injection: torch.Tensor,
         norm_val_tile: torch.Tensor,
         norm_sf_tile: torch.Tensor,
@@ -517,10 +721,213 @@ class _CombineAndMixNVFP4Runner:
                 down_val,
                 down_sf,
                 act_gscale,
+                a4_gscale,
                 gate_fp8,
                 gate_scale,
                 combined[start:end],
-                mixed[start:end],
+                mixed[start:end] if self.write_bf16 else mixed,
+                mixed_q,
+                mixed_sf,
+                a4_q,
+                a4_sf,
+                next_injection[start:end] if self.has_injection else next_injection,
+                norm_val_tile,
+                norm_sf_tile,
+                projected_tile,
+                bottleneck_fp8_tile,
+                bottleneck_scale_tile,
+                start,
+            )
+
+
+class _MixNVFP4Runner:
+    """Execute grouped_rmsnorm_nvfp4 -> NVFP4 down -> scaled_silu_fp8 -> gate_fp8_nvfp4norm in L2 slices."""
+
+    def __init__(
+        self,
+        mixer: PreparedHyperconnection,
+        chunk_tokens: int,
+        *,
+        norm_act_gscale: float,
+        emit_nvfp4: bool,
+        write_bf16: bool = True,
+    ) -> None:
+        self.eps = float(mixer.eps)
+        self.lowrank = int(mixer.lowrank)
+        self.has_injection = bool(mixer.has_injection)
+        self.tokens = int(mixer.tokens)
+        self.chunk_tokens = int(chunk_tokens)
+        self.norm_act_gscale = float(norm_act_gscale)
+        self.emit_nvfp4 = bool(emit_nvfp4)
+        self.write_bf16 = bool(write_bf16) or not self.emit_nvfp4
+        self.handle = next(_COMBINE_MIX_HANDLES)
+        _MIX_NVFP4_CONTEXTS[self.handle] = self
+
+    def warm(
+        self,
+        device: torch.device,
+        norm_gain: torch.Tensor,
+        down_val: torch.Tensor,
+        down_sf: torch.Tensor,
+        act_gscale: torch.Tensor,
+        gate_fp8: torch.Tensor,
+        gate_scale: torch.Tensor,
+    ) -> None:
+        key = (
+            "mix_only",
+            device,
+            self.chunk_tokens,
+            self.has_injection,
+            self.emit_nvfp4,
+            self.write_bf16,
+            self.norm_act_gscale,
+            int(down_val.shape[0]),
+            self.lowrank,
+        )
+        if key in _NVFP4_WARMED_KEYS or torch.cuda.is_current_stream_capturing():
+            return
+        chunk = self.chunk_tokens
+        res = torch.zeros((chunk, 10240), dtype=torch.bfloat16, device=device)
+        mixed = torch.empty((chunk if self.write_bf16 else 1, 2560), dtype=torch.bfloat16, device=device)
+        mixed_q = torch.empty((chunk if self.emit_nvfp4 else 1, 1280), dtype=torch.uint8, device=device)
+        mixed_sf = torch.empty(
+            (nvfp4_scale_storage_size(chunk, 2560) if self.emit_nvfp4 else 1,),
+            dtype=torch.uint8,
+            device=device,
+        )
+        next_inj = torch.empty((chunk if self.has_injection else 1, 4), dtype=torch.bfloat16, device=device)
+        norm_val = torch.empty((chunk, 5120), dtype=torch.uint8, device=device)
+        norm_sf = torch.empty((nvfp4_scale_storage_size(chunk, 10240),), dtype=torch.uint8, device=device)
+        projected = torch.empty((chunk, int(down_val.shape[0])), dtype=torch.bfloat16, device=device)
+        bt_fp8 = torch.empty((chunk, self.lowrank), dtype=torch.float8_e4m3fn, device=device)
+        bt_scale = torch.empty((chunk,), dtype=torch.float32, device=device)
+        self._run_slice(
+            res, norm_gain, down_val, down_sf, act_gscale, gate_fp8, gate_scale,
+            mixed, mixed_q, mixed_sf, next_inj,
+            norm_val, norm_sf, projected, bt_fp8, bt_scale, 0,
+        )
+        _NVFP4_WARMED_KEYS.add(key)
+
+    def _run_slice(
+        self,
+        residual: torch.Tensor,
+        norm_gain: torch.Tensor,
+        down_val: torch.Tensor,
+        down_sf: torch.Tensor,
+        act_gscale: torch.Tensor,
+        gate_fp8: torch.Tensor,
+        gate_scale: torch.Tensor,
+        mixed: torch.Tensor,
+        mixed_q: torch.Tensor,
+        mixed_sf: torch.Tensor,
+        next_injection: torch.Tensor,
+        norm_val_tile: torch.Tensor,
+        norm_sf_tile: torch.Tensor,
+        projected_tile: torch.Tensor,
+        bottleneck_fp8_tile: torch.Tensor,
+        bottleneck_scale_tile: torch.Tensor,
+        row_offset: int,
+    ) -> None:
+        chunk = int(residual.shape[0])
+        hc_cute.grouped_rmsnorm_nvfp4(
+            residual,
+            norm_gain,
+            norm_val_tile,
+            norm_sf_tile,
+            eps=self.eps,
+            streams=4,
+            hidden_size=2560,
+            zero_centered=False,
+            global_scale=self.norm_act_gscale,
+        )
+        torch.ops.aten._scaled_mm_v2.out(
+            norm_val_tile.view(torch.float4_e2m1fn_x2),
+            down_val.view(torch.float4_e2m1fn_x2).t(),
+            [norm_sf_tile.view(torch.float8_e4m3fn)],
+            _NVFP4_MM_RECIPES,
+            _NVFP4_MM_SWIZZLES,
+            [down_sf.view(torch.float8_e4m3fn)],
+            _NVFP4_MM_RECIPES,
+            _NVFP4_MM_SWIZZLES,
+            None,
+            torch.bfloat16,
+            out=projected_tile,
+        )
+        _scaled_silu_fp8_and_inj_kernel[(chunk,)](
+            projected_tile,
+            next_injection,
+            bottleneck_fp8_tile,
+            bottleneck_scale_tile,
+            chunk,
+            int(projected_tile.stride(0)),
+            HAS_INJ=self.has_injection,
+            S=4,
+            R=self.lowrank,
+            BLOCK_R=triton.next_power_of_2(self.lowrank),
+            num_warps=4,
+        )
+        grid = (triton.cdiv(chunk, 64), triton.cdiv(2560, 64))
+        _projection_gate_fp8_nvfp4norm_kernel[grid](
+            bottleneck_fp8_tile,
+            bottleneck_scale_tile,
+            gate_fp8,
+            gate_scale,
+            norm_val_tile,
+            norm_sf_tile,
+            mixed,
+            mixed_q,
+            mixed_sf,
+            act_gscale,
+            mixed_q,
+            mixed_sf,
+            act_gscale,
+            chunk,
+            row_offset,
+            H=2560,
+            S=4,
+            R=self.lowrank,
+            BM=64,
+            BH=64,
+            BK=64,
+            NORM_INV_GSCALE=1.0 / self.norm_act_gscale,
+            EMIT_NVFP4=self.emit_nvfp4,
+            WRITE_BF16=self.write_bf16,
+            EMIT_A4=False,
+            num_warps=4,
+            num_stages=3,
+        )
+
+    def run(
+        self,
+        residual: torch.Tensor,
+        norm_gain: torch.Tensor,
+        down_val: torch.Tensor,
+        down_sf: torch.Tensor,
+        act_gscale: torch.Tensor,
+        gate_fp8: torch.Tensor,
+        gate_scale: torch.Tensor,
+        mixed: torch.Tensor,
+        mixed_q: torch.Tensor,
+        mixed_sf: torch.Tensor,
+        next_injection: torch.Tensor,
+        norm_val_tile: torch.Tensor,
+        norm_sf_tile: torch.Tensor,
+        projected_tile: torch.Tensor,
+        bottleneck_fp8_tile: torch.Tensor,
+        bottleneck_scale_tile: torch.Tensor,
+    ) -> None:
+        step = self.chunk_tokens
+        for start in range(0, self.tokens, step):
+            end = start + step
+            self._run_slice(
+                residual[start:end],
+                norm_gain,
+                down_val,
+                down_sf,
+                act_gscale,
+                gate_fp8,
+                gate_scale,
+                mixed[start:end] if self.write_bf16 else mixed,
                 mixed_q,
                 mixed_sf,
                 next_injection[start:end] if self.has_injection else next_injection,
@@ -1004,16 +1411,33 @@ class PreparedHyperconnection:
                                    arguments=arguments, kwargs=kwargs)),))
         self.plans["combine_norm"] = plan
 
-    def functional(self, *, session, emit_nvfp4: bool = False):
+    def functional(
+        self,
+        *,
+        session,
+        emit_nvfp4: bool = False,
+        write_bf16: bool = True,
+        mix_nvfp4: bool = False,
+        mix_write_bf16: bool = True,
+        a4_experts=None,
+    ):
         self.has_injection = self.injection is not None
         self.down.functional(session=session)
         self.gate.functional(session=session)
         self._combine_mix_runner = None
         self._combine_mix_fp8_runner = None
         self._combine_mix_nvfp4_runner = None
+        self._mix_nvfp4_runner = None
         self._fp8_weights = None
         self._nvfp4_weights = None
+        self._mix_nvfp4_weights = None
         self._emit_nvfp4 = bool(emit_nvfp4)
+        self._write_bf16 = bool(write_bf16)
+        self._mix_nvfp4 = bool(mix_nvfp4)
+        self._mix_write_bf16 = bool(mix_write_bf16)
+        self._a4_experts = a4_experts
+        self._a4_gscale = None
+        self._deterministic_session = bool(getattr(session, "deterministic_output", False))
         register_finalizer(session, self._finalize_functional)
         return self
 
@@ -1048,22 +1472,133 @@ class PreparedHyperconnection:
                 down_val, down_sf, norm_act_gscale, act_gscale, gate_fp8, gate_scale = _quantize_nvfp4_fp8_pair(
                     following._module, following.down.weight, following.gate.weight
                 )
+                emit_a4 = False
+                a4_gscale = act_gscale
+                a4_experts = getattr(self, "_a4_experts", None)
+                if a4_experts is not None:
+                    from b12x.moe.fused_moe._binding_ops import (
+                        supports_a4_init_shared,
+                        supports_a4_prequant,
+                    )
+
+                    if (
+                        not getattr(a4_experts, "integrated_routing", False)
+                        and not getattr(a4_experts, "prequantized_input", False)
+                        and not getattr(a4_experts, "grouped_output", False)
+                        and bool(getattr(a4_experts, "precision", {}).get("a4_prefill"))
+                        and supports_a4_init_shared(a4_experts.plan, self.tokens)
+                        and supports_a4_prequant(a4_experts.plan, self.tokens)
+                    ):
+                        emit_a4 = True
+                        a4_gscale = a4_experts.experts._impl.a1_gscale
+                effective_write_bf16 = getattr(self, "_write_bf16", True)
+                if a4_experts is not None and not emit_a4:
+                    effective_write_bf16 = True
+                self._a4_experts = None
+                self._a4_gscale = a4_gscale
                 runner = _CombineAndMixNVFP4Runner(
                     self,
                     nvfp4_chunk,
                     norm_act_gscale=norm_act_gscale,
                     emit_nvfp4=getattr(self, "_emit_nvfp4", False),
+                    write_bf16=effective_write_bf16,
+                    emit_a4=emit_a4,
                 )
-                runner.warm(device, following.norm_gain, down_val, down_sf, act_gscale, gate_fp8, gate_scale)
+                runner.warm(device, following.norm_gain, down_val, down_sf, act_gscale, a4_gscale, gate_fp8, gate_scale)
                 self._combine_mix_nvfp4_runner = runner
-                self._nvfp4_weights = (down_val, down_sf, act_gscale, gate_fp8, gate_scale)
+                self._nvfp4_weights = (down_val, down_sf, act_gscale, a4_gscale, gate_fp8, gate_scale)
             elif (
                 self.tokens >= 2 * _L2_TILE_CHUNK_TOKENS
                 and self.tokens % _L2_TILE_CHUNK_TOKENS == 0
             ):
                 self._combine_mix_runner = _CombineAndMixRunner(self, _L2_TILE_CHUNK_TOKENS)
 
-    def mix_runtime(self, residual, normalized=None):
+        if (
+            getattr(self, "_mix_nvfp4", False)
+            and not getattr(self, "_deterministic_session", False)
+            and self.lowrank == 320
+            and not getattr(self.down, "dense", False)
+            and self.down.bias is None
+            and hasattr(self.gate, "plan")
+            and getattr(self, "_module", None) is not None
+        ):
+            device = self.norm_gain.device
+            sm12x = device.type == "cuda" and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+            if (
+                sm12x
+                and self.tokens >= _L2_TILE_CHUNK_TOKENS
+                and self.tokens % _L2_TILE_CHUNK_TOKENS == 0
+                and int(self.down.weight.shape[0]) % 16 == 0
+                and int(self.down.weight.shape[1]) == 10240
+            ):
+                nvfp4_chunk = (
+                    _L2_FP8_TILE_CHUNK_TOKENS
+                    if self.tokens % _L2_FP8_TILE_CHUNK_TOKENS == 0
+                    else _L2_TILE_CHUNK_TOKENS
+                )
+                down_val, down_sf, norm_act_gscale, act_gscale, gate_fp8, gate_scale = _quantize_nvfp4_fp8_pair(
+                    self._module, self.down.weight, self.gate.weight
+                )
+                mix_runner = _MixNVFP4Runner(
+                    self,
+                    nvfp4_chunk,
+                    norm_act_gscale=norm_act_gscale,
+                    emit_nvfp4=True,
+                    write_bf16=getattr(self, "_mix_write_bf16", True),
+                )
+                mix_runner.warm(device, self.norm_gain, down_val, down_sf, act_gscale, gate_fp8, gate_scale)
+                self._mix_nvfp4_runner = mix_runner
+                self._mix_nvfp4_weights = (down_val, down_sf, act_gscale, gate_fp8, gate_scale)
+
+    def mix_runtime(self, residual, normalized=None, *, want_nvfp4: bool = False):
+        mix_runner = getattr(self, "_mix_nvfp4_runner", None)
+        if want_nvfp4 and normalized is None and mix_runner is not None:
+            down_val, down_sf, act_gscale, gate_fp8, gate_scale = self._mix_nvfp4_weights
+            device = residual.device
+            dtype = residual.dtype
+            chunk = mix_runner.chunk_tokens
+            mixed = torch.empty(
+                (self.tokens if mix_runner.write_bf16 else 1, 2560),
+                dtype=dtype,
+                device=device,
+            )
+            mixed_q = torch.empty((self.tokens, 1280), dtype=torch.uint8, device=device)
+            mixed_sf = torch.empty(
+                (nvfp4_scale_storage_size(self.tokens, 2560),),
+                dtype=torch.uint8,
+                device=device,
+            )
+            next_injection = torch.empty(
+                (self.tokens if self.has_injection else 1, 4),
+                dtype=dtype,
+                device=device,
+            )
+            norm_val_tile = torch.empty((chunk, 5120), dtype=torch.uint8, device=device)
+            norm_sf_tile = torch.empty((nvfp4_scale_storage_size(chunk, 10240),), dtype=torch.uint8, device=device)
+            projected_tile = torch.empty((chunk, int(down_val.shape[0])), dtype=dtype, device=device)
+            bottleneck_fp8_tile = torch.empty((chunk, self.lowrank), dtype=torch.float8_e4m3fn, device=device)
+            bottleneck_scale_tile = torch.empty((chunk,), dtype=torch.float32, device=device)
+            _hc_mix_nvfp4(
+                residual,
+                self.norm_gain,
+                down_val,
+                down_sf,
+                act_gscale,
+                gate_fp8,
+                gate_scale,
+                mixed,
+                mixed_q,
+                mixed_sf,
+                next_injection,
+                norm_val_tile,
+                norm_sf_tile,
+                projected_tile,
+                bottleneck_fp8_tile,
+                bottleneck_scale_tile,
+                mix_runner.handle,
+            )
+            inj_out = next_injection if self.has_injection else None
+            return mixed, inj_out, (mixed_q, mixed_sf)
         if normalized is None:
             normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=residual.device)
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(
@@ -1074,7 +1609,8 @@ class PreparedHyperconnection:
         bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
         torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
                                                   self.plans["scaled_silu"].handle)
-        return self.gate(bottleneck, normalized), injection
+        mixed = self.gate(bottleneck, normalized)
+        return (mixed, injection, None) if want_nvfp4 else (mixed, injection)
 
     def combine_runtime(self, residual, block_output, injection):
         combined = torch.empty_like(residual)
@@ -1087,23 +1623,38 @@ class PreparedHyperconnection:
             eps=self.following.eps, zero_centered=False, plan=self.plans["combine_norm"],
             out=(combined, normalized))
 
-    def combine_and_mix_runtime(self, residual, block_output, injection, *, want_nvfp4: bool = False):
+    def combine_and_mix_runtime(
+        self,
+        residual,
+        block_output,
+        injection,
+        *,
+        want_nvfp4: bool = False,
+        want_a4: bool = False,
+        inplace: bool = False,
+    ):
         nvfp4_runner = getattr(self, "_combine_mix_nvfp4_runner", None)
         following = self.following
         if nvfp4_runner is not None:
-            down_val, down_sf, act_gscale, gate_fp8, gate_scale = self._nvfp4_weights
+            down_val, down_sf, act_gscale, a4_gscale, gate_fp8, gate_scale = self._nvfp4_weights
             device = residual.device
             dtype = residual.dtype
             chunk = nvfp4_runner.chunk_tokens
-            combined = torch.empty_like(residual)
-            mixed = torch.empty((self.tokens, 2560), dtype=dtype, device=device)
+            mixed = torch.empty(
+                (self.tokens if (nvfp4_runner.write_bf16 or nvfp4_runner.emit_a4) else 1, 2560),
+                dtype=dtype,
+                device=device,
+            )
             emit_q = nvfp4_runner.emit_nvfp4
+            emit_a4 = nvfp4_runner.emit_a4
             mixed_q = torch.empty((self.tokens if emit_q else 1, 1280), dtype=torch.uint8, device=device)
             mixed_sf = torch.empty(
                 (nvfp4_scale_storage_size(self.tokens, 2560) if emit_q else 1,),
                 dtype=torch.uint8,
                 device=device,
             )
+            a4_q = torch.empty((self.tokens if emit_a4 else 1, 1280), dtype=torch.uint8, device=device)
+            a4_sf = torch.empty((self.tokens if emit_a4 else 1, 160), dtype=torch.uint8, device=device)
             next_injection = torch.empty(
                 (self.tokens if following.has_injection else 1, 4),
                 dtype=dtype,
@@ -1115,31 +1666,66 @@ class PreparedHyperconnection:
             projected_tile = torch.empty((chunk, projected_width), dtype=dtype, device=device)
             bottleneck_fp8_tile = torch.empty((chunk, following.lowrank), dtype=torch.float8_e4m3fn, device=device)
             bottleneck_scale_tile = torch.empty((chunk,), dtype=torch.float32, device=device)
-            _hc_combine_and_mix_nvfp4(
-                residual,
-                block_output,
-                injection,
-                following.norm_gain,
-                down_val,
-                down_sf,
-                act_gscale,
-                gate_fp8,
-                gate_scale,
-                combined,
-                mixed,
-                mixed_q,
-                mixed_sf,
-                next_injection,
-                norm_val_tile,
-                norm_sf_tile,
-                projected_tile,
-                bottleneck_fp8_tile,
-                bottleneck_scale_tile,
-                nvfp4_runner.handle,
-            )
+            if inplace:
+                _hc_combine_and_mix_nvfp4_inplace(
+                    residual,
+                    block_output,
+                    injection,
+                    following.norm_gain,
+                    down_val,
+                    down_sf,
+                    act_gscale,
+                    a4_gscale,
+                    gate_fp8,
+                    gate_scale,
+                    mixed,
+                    mixed_q,
+                    mixed_sf,
+                    a4_q,
+                    a4_sf,
+                    next_injection,
+                    norm_val_tile,
+                    norm_sf_tile,
+                    projected_tile,
+                    bottleneck_fp8_tile,
+                    bottleneck_scale_tile,
+                    nvfp4_runner.handle,
+                )
+                combined = residual
+            else:
+                combined = torch.empty_like(residual)
+                _hc_combine_and_mix_nvfp4(
+                    residual,
+                    block_output,
+                    injection,
+                    following.norm_gain,
+                    down_val,
+                    down_sf,
+                    act_gscale,
+                    a4_gscale,
+                    gate_fp8,
+                    gate_scale,
+                    combined,
+                    mixed,
+                    mixed_q,
+                    mixed_sf,
+                    a4_q,
+                    a4_sf,
+                    next_injection,
+                    norm_val_tile,
+                    norm_sf_tile,
+                    projected_tile,
+                    bottleneck_fp8_tile,
+                    bottleneck_scale_tile,
+                    nvfp4_runner.handle,
+                )
             inj_out = next_injection if following.has_injection else None
+            nv_out = (mixed_q, mixed_sf) if emit_q else None
+            a4_out = (a4_q, a4_sf) if emit_a4 else None
+            if want_a4:
+                return combined, mixed, inj_out, nv_out, a4_out
             if want_nvfp4:
-                return combined, mixed, inj_out, ((mixed_q, mixed_sf) if emit_q else None)
+                return combined, mixed, inj_out, nv_out
             return combined, mixed, inj_out
         fp8_runner = getattr(self, "_combine_mix_fp8_runner", None)
         if fp8_runner is not None:
@@ -1180,11 +1766,15 @@ class PreparedHyperconnection:
                 fp8_runner.handle,
             )
             inj_out = next_injection if following.has_injection else None
+            if want_a4:
+                return combined, mixed, inj_out, None, None
             return (combined, mixed, inj_out, None) if want_nvfp4 else (combined, mixed, inj_out)
         runner = getattr(self, "_combine_mix_runner", None)
         if runner is None:
             combined, normalized = self.combine_norm_runtime(residual, block_output, injection)
             mixed, next_injection = following.mix_runtime(combined, normalized)
+            if want_a4:
+                return combined, mixed, next_injection, None, None
             return (combined, mixed, next_injection, None) if want_nvfp4 else (combined, mixed, next_injection)
         device = residual.device
         dtype = residual.dtype
@@ -1218,4 +1808,6 @@ class PreparedHyperconnection:
             runner.handle,
         )
         inj_out = next_injection if following.has_injection else None
+        if want_a4:
+            return combined, mixed, inj_out, None, None
         return (combined, mixed, inj_out, None) if want_nvfp4 else (combined, mixed, inj_out)

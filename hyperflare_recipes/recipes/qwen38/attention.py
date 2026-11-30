@@ -295,7 +295,13 @@ class PreparedAttention:
                         mrope_sections=(11, 11, 10), mrope_interleaved=True,
                         rms_norm_eps=module.config.rms_norm_eps,
                         attention_splits=16 if getattr(session, "deterministic_output", False) else 0,
-                        score_workspace_bytes=score_workspace)
+                        score_workspace_bytes=score_workspace,
+                        populate_selected_positions=(
+                            use_sharded
+                            or cache_only
+                            or batch > 1
+                            or getattr(session, "deterministic_output", False)
+                        ))
         if rotary.cos.shape[0] < context:
             raise ValueError("rotary table capacity must cover the admitted context")
         self.projections = {}
@@ -347,6 +353,11 @@ class PreparedAttention:
         )
         self.output_gate = None
         self.output_gate_nvfp4 = None
+        self.fused_qsa_gate_nvfp4 = False
+        self._fused_gate_nvfp4_alpha = None
+        self._fused_gate_nvfp4_val_shape = None
+        self._fused_gate_nvfp4_sc_shape = None
+        fused_nvfp4_binding_extras = {}
         if not cache_only:
             from b12x.gemm.blockscaled._linear import NVFP4LinearWeight
             from hyperflare_recipes.components.rms_norm import NVFP4Encoded, nvfp4_scale_storage_size
@@ -383,16 +394,36 @@ class PreparedAttention:
                 self.projections["o_proj"] = projection(
                     scratch.gated, o_w, scratch.output, "o_proj", encoded_nvfp4=enc_nvfp4
                 )
-                self.output_gate_nvfp4 = PreparedHeadGateNVFP4(
-                    scratch.attended.view(self.tokens, q_half),
-                    scratch.projected_qkv[:, q_half:2 * q_half],
-                    val_buf,
-                    sc_buf,
-                    o_w.activation_global_scale,
-                    alpha_val,
-                    session=session,
-                    name=f"{name}.output_gate_nvfp4",
+                can_fuse_into_qsa = (
+                    not caps.populate_selected_positions
+                    and not use_sharded
+                    and state.main_k_cache.dtype == torch.float8_e4m3fn
+                    and context <= 262144
+                    and (self.q_heads // self.kv_heads) <= 16
+                    and (q_half % 64 == 0)
                 )
+                if can_fuse_into_qsa:
+                    self.fused_qsa_gate_nvfp4 = True
+                    self._fused_gate_nvfp4_alpha = alpha_val
+                    self._fused_gate_nvfp4_val_shape = (self.tokens, q_half // 2)
+                    self._fused_gate_nvfp4_sc_shape = (scale_bytes,)
+                    fused_nvfp4_binding_extras = {
+                        "out_nvfp4_val": val_buf,
+                        "out_nvfp4_scale": sc_buf,
+                        "out_nvfp4_gscale": o_w.activation_global_scale,
+                    }
+                else:
+                    self.output_gate_nvfp4 = PreparedHeadGateNVFP4(
+                        scratch.attended.view(self.tokens, q_half),
+                        scratch.projected_qkv[:, q_half:2 * q_half],
+                        val_buf,
+                        sc_buf,
+                        o_w.activation_global_scale,
+                        alpha_val,
+                        request_ids=metadata.request_ids,
+                        session=session,
+                        name=f"{name}.output_gate_nvfp4",
+                    )
             else:
                 self.projections["o_proj"] = projection(scratch.gated, o_w, scratch.output, "o_proj")
                 if self.deinterleaved_qg:
@@ -419,7 +450,8 @@ class PreparedAttention:
         self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
         self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
             k_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)),
-            v_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)))
+            v_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)),
+            **fused_nvfp4_binding_extras)
         self.workspace = workspace
 
         def prepare(materialized):
@@ -480,11 +512,15 @@ class PreparedAttention:
                            if not use_sharded and concurrent and workspace.overlap else None)
 
     def dynamic(self) -> dict:
-        return {"query": self.scratch.query, "index_query": self.index_query,
-                "raw_index_key": self.index_key,
-                **{field: getattr(self.metadata, field) for field in
-                   ("request_ids", "query_positions", "rope_positions", "sequence_lengths",
-                    "query_start_loc", "num_accepted_tokens", "is_prefilling")}}
+        d = {"query": self.scratch.query, "index_query": self.index_query,
+             "raw_index_key": self.index_key,
+             **{field: getattr(self.metadata, field) for field in
+                ("request_ids", "query_positions", "rope_positions", "sequence_lengths",
+                 "query_start_loc", "num_accepted_tokens", "is_prefilling")}}
+        if self.fused_qsa_gate_nvfp4:
+            q_half = self.q_heads * 256
+            d["output_gate"] = self.scratch.projected_qkv[:, q_half:2 * q_half]
+        return d
 
     def rebind_pages_for_preparation(self, state: QSAState) -> None:
         """Replace only cache page pools before final CUDA graph capture."""
@@ -531,7 +567,7 @@ class PreparedAttention:
         self.workspace_bytes = self.workspace.numel()
         self.constants = {name: value for name, value in self.binding_kwargs.items()
             if name not in ("main_block_table", "compressed_block_table", "raw_state_slot_ids",
-                            "output", "selected_positions")}
+                            "output", "selected_positions", "out_nvfp4_val", "out_nvfp4_scale")}
         self.scratch = self.metadata = self.index_query = self.index_key = None
         self.binding = self.binding_kwargs = self.workspace = None
 
@@ -623,8 +659,10 @@ class PreparedAttention:
                 selected=stage.bindings["selected_positions"], block_table=stage.metadata.main_block_table,
                 requests=stage.metadata.request_ids, positions=stage.metadata.query_positions)
         if self.output_gate_nvfp4 is not None:
-            enc = self.output_gate_nvfp4(attended.flatten(1), stage.gate)
+            enc = self.output_gate_nvfp4(attended.flatten(1), stage.gate, request_ids=stage.metadata.request_ids)
             output = self.projections["o_proj"](encoded_nvfp4=enc)
+            if getattr(self.projections["o_proj"], "bias", None) is None:
+                return output
         else:
             gated = self._apply_output_gate_runtime(attended, stage.gate)
             output = self.projections["o_proj"](gated)
@@ -680,6 +718,17 @@ class PreparedAttention:
                 "raw_index_key": projected_index[:, 512:], **{name: getattr(metadata, name) for name in
                     ("request_ids", "query_positions", "rope_positions", "sequence_lengths", "query_start_loc",
                      "num_accepted_tokens", "is_prefilling")}}
+            fused_nvfp4_val = fused_nvfp4_sc = None
+            if self.fused_qsa_gate_nvfp4:
+                fused_nvfp4_val = torch.empty(
+                    self._fused_gate_nvfp4_val_shape, dtype=torch.uint8, device=source.device
+                )
+                fused_nvfp4_sc = torch.empty(
+                    self._fused_gate_nvfp4_sc_shape, dtype=torch.uint8, device=source.device
+                )
+                bindings["out_nvfp4_val"] = fused_nvfp4_val
+                bindings["out_nvfp4_scale"] = fused_nvfp4_sc
+                dynamic["output_gate"] = gate
             if self.sharded is not None:
                 self.sharded(source, bindings, dynamic, self.workspace_bytes)
             elif self.concurrent is None:
@@ -689,13 +738,22 @@ class PreparedAttention:
                 self.concurrent.attend_runtime(source, bindings, dynamic, projection_workspaces)
         if self.cache_only:
             return None
+        if self.fused_qsa_gate_nvfp4:
+            enc = NVFP4Encoded(fused_nvfp4_val, fused_nvfp4_sc, self._fused_gate_nvfp4_alpha)
+            output = self.projections["o_proj"](encoded_nvfp4=enc)
+            if getattr(self.projections["o_proj"], "bias", None) is None:
+                return output
+            output.masked_fill_((metadata.request_ids < 0)[:, None], 0)
+            return output
         if self.sparse is not None:
             attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,
                 requests=metadata.request_ids, positions=metadata.query_positions)
         if self.output_gate_nvfp4 is not None:
-            enc = self.output_gate_nvfp4(attended.flatten(1), gate)
+            enc = self.output_gate_nvfp4(attended.flatten(1), gate, request_ids=metadata.request_ids)
             output = self.projections["o_proj"](encoded_nvfp4=enc)
+            if getattr(self.projections["o_proj"], "bias", None) is None:
+                return output
         else:
             gated = self._apply_output_gate_runtime(attended, gate)
             output = self.projections["o_proj"](gated)

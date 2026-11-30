@@ -10,6 +10,9 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
+import triton
+import triton.language as tl
+import triton.language.extra.cuda.libdevice as libdevice
 from b12x.moe import fused_moe
 from b12x.moe.fused_moe.workloads import TUNING_WORKLOAD_VERSION
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
@@ -17,7 +20,214 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 from hyperflare_recipes.fixtures import fused_moe as moe_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.triton import launch_triton, warmup_triton
 from ignition.preparation.tuning import declare, register_finalizer
+
+
+_SCALED_ROUTE_CONFIG = triton.Config({}, num_warps=4)
+
+
+@triton.autotune(configs=[_SCALED_ROUTE_CONFIG], key=[])
+@triton.jit
+def _route_topk_scaled_kernel(
+    logits_ptr,
+    topk_logits_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    correction_bias_ptr,
+    image_correction_bias_ptr,
+    image_mask_ptr,
+    num_valid_tokens_ptr,
+    logits_row_stride,
+    topk_row_stride,
+    ids_row_stride,
+    weights_row_stride,
+    correction_bias_stride,
+    image_correction_bias_stride,
+    image_mask_stride,
+    routed_scaling_factor,
+    num_experts,
+    LOGITS_SCALE: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    TOP_K: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    SCORE_FUNC: tl.constexpr,
+    HAS_CORRECTION_BIAS: tl.constexpr,
+    HAS_IMAGE_BIAS: tl.constexpr,
+    HAS_VALID_TOKENS: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    topk_offsets = tl.arange(0, TOPK_BLOCK)
+    topk_mask = topk_offsets < TOP_K
+
+    if HAS_VALID_TOKENS:
+        if pid >= tl.load(num_valid_tokens_ptr):
+            tl.store(topk_logits_ptr + pid * topk_row_stride + topk_offsets, 0.0, topk_mask)
+            tl.store(topk_ids_ptr + pid * ids_row_stride + topk_offsets, -1, topk_mask)
+            tl.store(topk_weights_ptr + pid * weights_row_stride + topk_offsets, 0.0, topk_mask)
+            return
+
+    expert_offsets = tl.arange(0, BLOCK_E)
+    expert_offsets_i32 = expert_offsets.to(tl.int32)
+    neg_inf = float("-inf")
+    logits = tl.load(
+        logits_ptr + pid * logits_row_stride + expert_offsets,
+        mask=expert_offsets < num_experts,
+        other=neg_inf,
+    ).to(tl.float32) * LOGITS_SCALE
+    if SCORE_FUNC == "sqrtsoftplus":
+        scores = tl.sqrt(tl.maximum(logits, 0.0) + libdevice.log1p(tl.exp(-tl.abs(logits))))
+    elif SCORE_FUNC == "sigmoid":
+        scores = tl.sigmoid(logits)
+    elif HAS_CORRECTION_BIAS or HAS_IMAGE_BIAS:
+        exp_logits = tl.exp(logits - tl.max(logits, axis=0))
+        scores = exp_logits / tl.sum(exp_logits, axis=0)
+    else:
+        scores = logits
+    selection_scores = scores
+    if HAS_CORRECTION_BIAS:
+        selection_scores += tl.load(
+            correction_bias_ptr + expert_offsets * correction_bias_stride,
+            mask=expert_offsets < num_experts,
+            other=0.0,
+        ).to(tl.float32)
+    if HAS_IMAGE_BIAS:
+        is_image = tl.load(image_mask_ptr + pid * image_mask_stride)
+        image_bias = tl.load(
+            image_correction_bias_ptr + expert_offsets * image_correction_bias_stride,
+            mask=expert_offsets < num_experts,
+            other=0.0,
+        ).to(tl.float32)
+        selection_scores = tl.where(is_image, scores + image_bias, selection_scores)
+    eligible = expert_offsets < num_experts
+    remaining = tl.where(eligible, selection_scores, neg_inf)
+
+    clean = remaining + 0.0
+    bits = clean.to(tl.uint32, bitcast=True)
+    key_u32 = tl.where((bits & 0x80000000) != 0, ~bits, bits | 0x80000000)
+    packed = tl.where(
+        eligible,
+        (key_u32.to(tl.uint64) << 16) | expert_offsets.to(tl.uint64),
+        tl.full((BLOCK_E,), 0, dtype=tl.uint64),
+    )
+    topk_ids = tl.zeros((TOPK_BLOCK,), dtype=tl.int32)
+    for slot in range(TOP_K):
+        best_packed = tl.max(packed, axis=0)
+        best_ids = (best_packed & 0xFFFF).to(tl.int32)
+        topk_ids = tl.where(topk_offsets == slot, best_ids, topk_ids)
+        packed = tl.where(expert_offsets_i32 == best_ids, 0, packed)
+
+    topk_logits = tl.gather(logits, topk_ids, axis=0)
+    if SCORE_FUNC == "sqrtsoftplus" or SCORE_FUNC == "sigmoid":
+        topk_weights = tl.where(topk_mask, tl.gather(scores, topk_ids, axis=0), 0.0)
+        if RENORMALIZE and (TOP_K > 1 or SCORE_FUNC == "sigmoid"):
+            topk_weights /= tl.sum(topk_weights, axis=0) + 1e-20
+    elif RENORMALIZE:
+        masked_logits = tl.where(topk_mask, topk_logits, neg_inf)
+        shifted = masked_logits - tl.max(masked_logits, axis=0)
+        exp_logits = tl.where(topk_mask, tl.exp(shifted), 0.0)
+        topk_weights = exp_logits / tl.sum(exp_logits, axis=0)
+    else:
+        topk_weights = topk_logits
+    topk_weights *= routed_scaling_factor
+
+    tl.store(topk_logits_ptr + pid * topk_row_stride + topk_offsets, topk_logits, mask=topk_mask)
+    tl.store(topk_ids_ptr + pid * ids_row_stride + topk_offsets, topk_ids, mask=topk_mask)
+    tl.store(topk_weights_ptr + pid * weights_row_stride + topk_offsets, topk_weights, mask=topk_mask)
+
+
+class _PreparedScaledRouter:
+    """Fused scaled-logit top-k routing preserving b12x routing semantics."""
+
+    def __init__(
+        self,
+        logits: torch.Tensor,
+        scratch: RouterScratch,
+        *,
+        logits_scale: float,
+        score_func: str,
+        renormalize: bool,
+        routed_scaling_factor: float,
+        correction_bias=None,
+        image_correction_bias=None,
+        image_mask=None,
+        num_valid_tokens=None,
+    ):
+        tokens, experts = logits.shape
+        top_k = scratch.ids.shape[1]
+        self.grid = (tokens, 1, 1)
+        self.num_experts = int(experts)
+        self.routed_scaling_factor = float(routed_scaling_factor)
+        self.logits_row_stride = int(logits.stride(0))
+        self.topk_row_stride = int(scratch.selected_logits.stride(0))
+        self.ids_row_stride = int(scratch.ids.stride(0))
+        self.weights_row_stride = int(scratch.weights.stride(0))
+        self.correction_bias = correction_bias
+        self.image_correction_bias = image_correction_bias
+        self.correction_bias_stride = int(correction_bias.stride(0)) if correction_bias is not None else 0
+        self.image_correction_bias_stride = (
+            int(image_correction_bias.stride(0)) if image_correction_bias is not None else 0
+        )
+        self.image_mask_stride = int(image_mask.stride(0)) if image_mask is not None else 0
+        self.options = {
+            "LOGITS_SCALE": float(logits_scale),
+            "BLOCK_E": triton.next_power_of_2(experts),
+            "TOP_K": int(top_k),
+            "TOPK_BLOCK": triton.next_power_of_2(top_k),
+            "RENORMALIZE": bool(renormalize),
+            "SCORE_FUNC": str(score_func),
+            "HAS_CORRECTION_BIAS": correction_bias is not None,
+            "HAS_IMAGE_BIAS": image_correction_bias is not None and image_mask is not None,
+            "HAS_VALID_TOKENS": num_valid_tokens is not None,
+        }
+        args = self._build_args(
+            logits, scratch, image_mask=image_mask, num_valid_tokens=num_valid_tokens
+        )
+        self.compiled = warmup_triton(
+            _route_topk_scaled_kernel.fn,
+            args,
+            self.grid,
+            num_warps=_SCALED_ROUTE_CONFIG.num_warps,
+            **self.options,
+        )
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["compiled"] = None
+        return state
+
+    def _build_args(self, logits, scratch, *, image_mask=None, num_valid_tokens=None):
+        bias = self.correction_bias if self.correction_bias is not None else logits
+        img_bias = self.image_correction_bias if self.image_correction_bias is not None else logits
+        mask = image_mask if image_mask is not None else scratch.ids
+        valid = num_valid_tokens if num_valid_tokens is not None else scratch.ids
+        return (
+            logits,
+            scratch.selected_logits,
+            scratch.ids,
+            scratch.weights,
+            bias,
+            img_bias,
+            mask,
+            valid,
+            self.logits_row_stride,
+            self.topk_row_stride,
+            self.ids_row_stride,
+            self.weights_row_stride,
+            self.correction_bias_stride,
+            self.image_correction_bias_stride,
+            self.image_mask_stride,
+            self.routed_scaling_factor,
+            self.num_experts,
+        )
+
+    def __call__(self, logits, scratch, *, image_mask=None, num_valid_tokens=None):
+        args = self._build_args(
+            logits, scratch, image_mask=image_mask, num_valid_tokens=num_valid_tokens
+        )
+        compiled = None if torch.compiler.is_compiling() else self.compiled
+        launch_triton(_route_topk_scaled_kernel, compiled, args, self.grid, **self.options)
 
 
 def _prepare_scale_expansion(state, *, ids, experts, workspace):
@@ -119,7 +329,8 @@ class PreparedRouter:
 
     def __init__(self, logits: torch.Tensor, scratch: RouterScratch, *,
                  session: PreparationSession, name: str, score_func="softmax",
-                 renormalize=True, routed_scaling_factor=1.0, correction_bias=None,
+                 renormalize=True, routed_scaling_factor=1.0, logits_scale=1.0,
+                 correction_bias=None,
                  image_correction_bias=None, image_mask=None, num_valid_tokens=None):
         if logits.ndim != 2 or logits.dtype not in (torch.bfloat16, torch.float32) or logits.stride(1) != 1:
             raise ValueError("router logits must be BF16 or FP32 [tokens, experts] with contiguous expert columns")
@@ -147,10 +358,25 @@ class PreparedRouter:
             has_valid_tokens=num_valid_tokens is not None,
             logits_row_stride=logits.stride(0), topk_row_stride=scratch.selected_logits.stride(0),
             ids_row_stride=scratch.ids.stride(0), weights_row_stride=scratch.weights.stride(0)))
-        options = dict(self.options)
-        declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
-            run=lambda: state.run(logits, scratch.selected_logits, scratch.ids, scratch.weights, **options),
-            owners=(logits, scratch))),))
+        self._scaled_runner = None
+        if float(logits_scale) != 1.0:
+            self._scaled_runner = _PreparedScaledRouter(
+                logits,
+                scratch,
+                logits_scale=float(logits_scale),
+                score_func=score_func,
+                renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+            )
+        else:
+            options = dict(self.options)
+            declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
+                run=lambda: state.run(logits, scratch.selected_logits, scratch.ids, scratch.weights, **options),
+                owners=(logits, scratch))),))
 
     def functional(self, *, session):
         """Return route destinations allocated within the traced forward."""
@@ -187,8 +413,16 @@ class PreparedRouter:
         if scratch is None:
             scratch = self.empty_routes()
             options = self.runtime_options(image_mask=image_mask, num_valid_tokens=num_valid_tokens)
-        fused_moe.route_topk(self.plan, logits, scratch.selected_logits,
-                             scratch.ids, scratch.weights, **options)
+        if self._scaled_runner is not None:
+            self._scaled_runner(
+                logits,
+                scratch,
+                image_mask=options.get("image_mask"),
+                num_valid_tokens=options.get("num_valid_tokens"),
+            )
+        else:
+            fused_moe.route_topk(self.plan, logits, scratch.selected_logits,
+                                 scratch.ids, scratch.weights, **options)
         if self.scratch is None:
             return scratch
 
@@ -348,7 +582,7 @@ class PreparedRoutedExperts:
     def _finalize_functional(self):
         from b12x.moe.fused_moe._binding_ops import (
             release_scale_templates, release_weight_views, scale_buffers,
-            supports_a4_init_shared, supports_prequant_mxfp8,
+            supports_a4_init_shared, supports_a4_prequant, supports_prequant_mxfp8,
         )
 
         specs = self.plan.scratch_specs()
@@ -366,6 +600,15 @@ class PreparedRoutedExperts:
             and not getattr(self, "grouped_output", False)
             and bool(getattr(self, "precision", {}).get("a4_prefill"))
             and supports_a4_init_shared(self.plan, self.output_layout[0][0])
+        )
+        self.accepts_a4_prequant = (
+            self.accepts_a4_init_shared
+            and supports_a4_prequant(self.plan, self.output_layout[0][0])
+        )
+        self.a4_input_gscale = (
+            self.experts._impl.a1_gscale
+            if self.accepts_a4_prequant
+            else None
         )
         release_weight_views(self.experts._impl)
         if self.experts.has_csf_blocks and self.preparation_arena is not None:
@@ -388,7 +631,7 @@ class PreparedRoutedExperts:
 
     def __call__(self, source=None, ids=None, weights=None, *, router_logits=None, selected_logits=None,
                  image_mask=None, num_valid_tokens=None, prequant_a_values=None, prequant_a_scales=None,
-                 a_scales=None, shared_projected=None, shared_gate=None):
+                 a_scales=None, shared_projected=None, shared_gate=None, output_init=None):
         if self.output is None:
             from b12x.moe.fused_moe._binding_ops import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
@@ -398,7 +641,11 @@ class PreparedRoutedExperts:
             if source is None or ids is None or weights is None:
                 raise ValueError("functional experts require source, expert IDs, and route weights")
             shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            output = (
+                output_init
+                if output_init is not None
+                else torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            )
             scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
             storage = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.scale_layouts]
@@ -418,14 +665,18 @@ class PreparedRoutedExperts:
                     self.precision.get("a4_prefill"))
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
+            elif output_init is not None:
+                prepared_moe_shared_out(source, weights, ids, None, None, output, scratch,
+                    self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None, False,
+                    self.precision.get("a4_prefill"), prequant_a_values, prequant_a_scales, True)
+            elif shared_projected is not None and shared_gate is not None:
+                prepared_moe_shared_out(source, weights, ids, shared_projected, shared_gate, output, scratch,
+                    self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None, False,
+                    self.precision.get("a4_prefill"), prequant_a_values, prequant_a_scales, False)
             elif prequant_a_values is not None and prequant_a_scales is not None:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
                     scratch, self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None,
                     False, self.precision.get("a4_prefill"))
-            elif shared_projected is not None and shared_gate is not None:
-                prepared_moe_shared_out(source, weights, ids, shared_projected, shared_gate, output, scratch,
-                    self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"))
             else:
                 prepared_moe_out(source, weights, ids, output, scratch, self.scale_inputs, storage,
                     self.plan.handle, True, None, None, None, None, None, False,

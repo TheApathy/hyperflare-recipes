@@ -26,7 +26,7 @@ class QSABenchmarkInputs:
         pages = history_pages + active * suffix_pages
         history = history_pages * caps.main_page_size
         shared = {"index_q_norm_weight", "index_k_norm_weight", "rope_cos", "rope_sin",
-                  "k_descale", "v_descale"}
+                  "k_descale", "v_descale", "out_nvfp4_gscale"}
         self.binding = {}
         for name, value in binding.items():
             if name in shared:
