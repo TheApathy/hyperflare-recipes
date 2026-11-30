@@ -25,7 +25,8 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 _MXFP8_TO_NVFP4_CACHE: dict[tuple[int, int, int, int], object] = {}
-_NVFP4_PREFILL_ACT_GLOBAL_SCALE = 2.0
+_NVFP4_PREFILL_WEIGHT_GLOBAL_SCALE = 4.0
+_NVFP4_PREFILL_ACT_GLOBAL_SCALE = 0.25
 
 
 def repack_mxfp8_to_nvfp4(weight, *, cache: bool = True):
@@ -58,9 +59,11 @@ def repack_mxfp8_to_nvfp4(weight, *, cache: bool = True):
         val = float(chunk_f.abs().max().item())
         if val > max_abs:
             max_abs = val
-    w_gs_val = (6.0 * 448.0) / max(max_abs, 1e-12)
+    w_gs_cap = (6.0 * 448.0) / max(max_abs, 1e-12)
+    w_gs_val = min(_NVFP4_PREFILL_WEIGHT_GLOBAL_SCALE, w_gs_cap)
+    a_gs_val = 1.0 / w_gs_val
     w_gs = persistent_copy(torch.tensor([w_gs_val], dtype=torch.float32, device=device))
-    a_gs = persistent_copy(torch.tensor([_NVFP4_PREFILL_ACT_GLOBAL_SCALE], dtype=torch.float32, device=device))
+    a_gs = persistent_copy(torch.tensor([a_gs_val], dtype=torch.float32, device=device))
 
     # Pass 2: quantize dequantized BF16 chunks directly into persistent NVFP4 storage.
     n_pad = ((n_rows + 127) // 128) * 128
@@ -419,8 +422,10 @@ class QuantizedProjection:
             raw_source = enc_values.view(rows, columns // 2, 1), lhs_scale_mma
             raw_weight = weight.values.view(weight.out_features, columns // 2, 1), weight.scale_mma
             raw_output = output.view(rows, weight.out_features, 1)
+            self._nvfp4_unit_alpha = abs(float(enc_alpha.item()) - 1.0) < 1e-6
+            query_alpha = None if self._nvfp4_unit_alpha else enc_alpha
             query = blockscaled.query_from_call(
-                raw_source, raw_weight, out=raw_output, alpha=enc_alpha,
+                raw_source, raw_weight, out=raw_output, alpha=query_alpha,
                 ab_dtype="float4_e2m1fn", sf_dtype="float8_e4m3fn", sf_vec_size=16,
                 allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
                 deterministic_output=deterministic_output,
@@ -453,7 +458,7 @@ class QuantizedProjection:
             def prepare_projection(state):
                 storage = selected_workspace(state_workspace_nbytes(state))
                 return PreparedCall(
-                    run=lambda: state.run(*raw_source, *raw_weight, enc_alpha,
+                    run=lambda: state.run(*raw_source, *raw_weight, query_alpha,
                         raw_output, storage.view(torch.float32), torch.bfloat16, None),
                     owners=prime_owners(workspace, storage, encoded_nvfp4),
                 )
@@ -474,12 +479,13 @@ class QuantizedProjection:
                        as_grouped_scale_view(trial_scales.view(1, -1), rows, columns))
                 out = trial_output.view(rows, weight.out_features, 1)
                 storage = selected_workspace(state_workspace_nbytes(state))
+                bench_alpha = None if self._nvfp4_unit_alpha else trial_alpha
                 def produce():
                     trial_values.copy_(seeds[0])
                     trial_scales.copy_(seeds[1])
 
                 def run():
-                    state.run(*lhs, *raw_weight, trial_alpha,
+                    state.run(*lhs, *raw_weight, bench_alpha,
                               out, storage.view(torch.float32), torch.bfloat16, None)
                     if bias is not None:
                         trial_output.add_(bias)
@@ -735,7 +741,7 @@ class QuantizedProjection:
                 (lhs_q_3d, lhs_sf_mma),
                 (rhs_q_3d, rhs_sf_mma),
                 out=out_3d,
-                alpha=alpha,
+                alpha=None if getattr(self, "_nvfp4_unit_alpha", False) else alpha,
                 workspace=workspace_f32,
                 plan=self.plan,
             )

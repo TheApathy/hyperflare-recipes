@@ -377,10 +377,12 @@ class PreparedGDN:
         def _maybe_input_nvfp4(key: str, weight):
             if preencoded_nvfp4 is None or key not in ("in_proj_qkvz", "in_proj_qkv", "in_proj_z"):
                 return None
+            from .linear import _NVFP4_PREFILL_ACT_GLOBAL_SCALE
+
             if (
                 isinstance(weight, NVFP4LinearWeight)
                 and weight.activation_global_scale is not None
-                and abs(float(weight.activation_global_scale.item()) - 2.0) < 1e-6
+                and abs(float(weight.activation_global_scale.item()) - _NVFP4_PREFILL_ACT_GLOBAL_SCALE) < 1e-6
                 and weight.in_features == weight.padded_in_features == source.shape[1]
                 and weight.in_features % 128 == 0
                 and weight.out_features % 16 == 0

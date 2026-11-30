@@ -314,13 +314,14 @@ class PreparedAttention:
             if preencoded_nvfp4 is None:
                 return None
             from b12x.gemm.blockscaled._linear import NVFP4LinearWeight
+            from hyperflare_recipes.components.linear import _NVFP4_PREFILL_ACT_GLOBAL_SCALE
             from hyperflare_recipes.components.rms_norm import NVFP4Encoded
             from ignition.preparation.tensor_metadata import record_numeric_tensor
 
             if (
                 isinstance(weight, NVFP4LinearWeight)
                 and weight.activation_global_scale is not None
-                and abs(float(weight.activation_global_scale.item()) - 2.0) < 1e-6
+                and abs(float(weight.activation_global_scale.item()) - _NVFP4_PREFILL_ACT_GLOBAL_SCALE) < 1e-6
                 and weight.in_features == weight.padded_in_features == source.shape[1]
                 and weight.in_features % 128 == 0
                 and weight.out_features % 16 == 0

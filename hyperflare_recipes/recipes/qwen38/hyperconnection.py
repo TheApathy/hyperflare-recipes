@@ -26,7 +26,7 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 from torch.nn.functional import ScalingType, SwizzleType
 
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate, PreparedShardedHyperconnectionGate
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import _NVFP4_PREFILL_ACT_GLOBAL_SCALE, UnquantizedProjection
 from hyperflare_recipes.components.rms_norm import nvfp4_scale_storage_size
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from ignition.preparation.tuning import declare, register_finalizer
@@ -41,9 +41,9 @@ _L2_TILE_CHUNK_TOKENS = 1024
 _L2_FP8_TILE_CHUNK_TOKENS = 2048
 _FP8_WARMED_KEYS: set[tuple[object, ...]] = set()
 _NVFP4_WARMED_KEYS: set[tuple[object, ...]] = set()
-_NVFP4_HC_ACT_GSCALE = 2.0
-_NVFP4_MM_RECIPES = [int(ScalingType.BlockWise1x16.value), int(ScalingType.TensorWise.value)]
-_NVFP4_MM_SWIZZLES = [int(SwizzleType.SWIZZLE_32_4_4.value), int(SwizzleType.NO_SWIZZLE.value)]
+_NVFP4_HC_WEIGHT_GSCALE = 4.0
+_NVFP4_MM_RECIPES = [int(ScalingType.BlockWise1x16.value)]
+_NVFP4_MM_SWIZZLES = [int(SwizzleType.SWIZZLE_32_4_4.value)]
 
 
 @torch.library.custom_op(
@@ -208,8 +208,6 @@ def _hc_combine_and_mix_nvfp4(
     norm_gain: torch.Tensor,
     down_val: torch.Tensor,
     down_sf: torch.Tensor,
-    down_alpha: torch.Tensor,
-    one_f32: torch.Tensor,
     act_gscale: torch.Tensor,
     gate_fp8: torch.Tensor,
     gate_scale: torch.Tensor,
@@ -232,8 +230,6 @@ def _hc_combine_and_mix_nvfp4(
         norm_gain,
         down_val,
         down_sf,
-        down_alpha,
-        one_f32,
         act_gscale,
         gate_fp8,
         gate_scale,
@@ -258,8 +254,6 @@ def _fake_hc_combine_and_mix_nvfp4(
     norm_gain,
     down_val,
     down_sf,
-    down_alpha,
-    one_f32,
     act_gscale,
     gate_fp8,
     gate_scale,
@@ -287,7 +281,9 @@ def _quantize_nvfp4_fp8_pair(module: torch.nn.Module, down_weight: torch.Tensor,
     with torch.no_grad():
         down_rows, down_cols = int(down_weight.shape[0]), int(down_weight.shape[1])
         max_abs = float(down_weight.float().abs().max().item())
-        w_gs_val = (6.0 * 448.0) / max(max_abs, 1e-12)
+        w_gs_cap = (6.0 * 448.0) / max(max_abs, 1e-12)
+        w_gs_val = min(_NVFP4_HC_WEIGHT_GSCALE, w_gs_cap)
+        norm_act_gscale = 1.0 / w_gs_val
         w_gs = torch.tensor([w_gs_val], dtype=torch.float32, device=device)
         down_val = persistent_empty((down_rows, down_cols // 2), torch.uint8, device)
         down_sf = persistent_zeros((nvfp4_scale_storage_size(down_rows, down_cols),), torch.uint8, device)
@@ -310,11 +306,9 @@ def _quantize_nvfp4_fp8_pair(module: torch.nn.Module, down_weight: torch.Tensor,
             RECIPROCAL=False,
             num_warps=4,
         )
-        act_gscale = persistent_copy(torch.tensor([_NVFP4_HC_ACT_GSCALE], dtype=torch.float32, device=device))
-        down_alpha = persistent_copy(
-            torch.tensor([1.0 / (_NVFP4_HC_ACT_GSCALE * w_gs_val)], dtype=torch.float32, device=device)
+        act_gscale = persistent_copy(
+            torch.tensor([_NVFP4_PREFILL_ACT_GLOBAL_SCALE], dtype=torch.float32, device=device)
         )
-        one_f32 = persistent_copy(torch.ones((1,), dtype=torch.float32, device=device))
 
         gate_scale_row = gate_weight.float().abs().amax(dim=1).clamp_min(1e-6) / 448.0
         gate_fp8 = persistent_copy(
@@ -324,9 +318,9 @@ def _quantize_nvfp4_fp8_pair(module: torch.nn.Module, down_weight: torch.Tensor,
             .contiguous()
         )
         gate_scale = persistent_copy(gate_scale_row.contiguous())
-        for t in (down_val, down_sf, down_alpha, one_f32, act_gscale, gate_fp8, gate_scale):
+        for t in (down_val, down_sf, act_gscale, gate_fp8, gate_scale):
             record_numeric_tensor(t)
-    cached = (down_val, down_sf, down_alpha, one_f32, act_gscale, gate_fp8, gate_scale)
+    cached = (down_val, down_sf, norm_act_gscale, act_gscale, gate_fp8, gate_scale)
     module._flare_hc_nvfp4_weights = cached
     return cached
 
@@ -334,13 +328,21 @@ def _quantize_nvfp4_fp8_pair(module: torch.nn.Module, down_weight: torch.Tensor,
 class _CombineAndMixNVFP4Runner:
     """Execute combine_norm_nvfp4 -> NVFP4 down -> scaled_silu_fp8 -> gate_fp8_nvfp4norm in L2 slices."""
 
-    def __init__(self, mixer: PreparedHyperconnection, chunk_tokens: int, *, emit_nvfp4: bool) -> None:
+    def __init__(
+        self,
+        mixer: PreparedHyperconnection,
+        chunk_tokens: int,
+        *,
+        norm_act_gscale: float,
+        emit_nvfp4: bool,
+    ) -> None:
         following = mixer.following
         self.eps = float(following.eps)
         self.lowrank = int(following.lowrank)
         self.has_injection = bool(following.has_injection)
         self.tokens = int(mixer.tokens)
         self.chunk_tokens = int(chunk_tokens)
+        self.norm_act_gscale = float(norm_act_gscale)
         self.emit_nvfp4 = bool(emit_nvfp4)
         self.handle = next(_COMBINE_MIX_HANDLES)
         _COMBINE_MIX_NVFP4_CONTEXTS[self.handle] = self
@@ -351,8 +353,6 @@ class _CombineAndMixNVFP4Runner:
         norm_gain: torch.Tensor,
         down_val: torch.Tensor,
         down_sf: torch.Tensor,
-        down_alpha: torch.Tensor,
-        one_f32: torch.Tensor,
         act_gscale: torch.Tensor,
         gate_fp8: torch.Tensor,
         gate_scale: torch.Tensor,
@@ -362,6 +362,7 @@ class _CombineAndMixNVFP4Runner:
             self.chunk_tokens,
             self.has_injection,
             self.emit_nvfp4,
+            self.norm_act_gscale,
             int(down_val.shape[0]),
             self.lowrank,
         )
@@ -387,7 +388,7 @@ class _CombineAndMixNVFP4Runner:
         bt_scale = torch.empty((chunk,), dtype=torch.float32, device=device)
         self._run_slice(
             res, blk, inj, norm_gain,
-            down_val, down_sf, down_alpha, one_f32, act_gscale, gate_fp8, gate_scale,
+            down_val, down_sf, act_gscale, gate_fp8, gate_scale,
             comb, mixed, mixed_q, mixed_sf, next_inj,
             norm_val, norm_sf, projected, bt_fp8, bt_scale, 0,
         )
@@ -401,8 +402,6 @@ class _CombineAndMixNVFP4Runner:
         norm_gain: torch.Tensor,
         down_val: torch.Tensor,
         down_sf: torch.Tensor,
-        down_alpha: torch.Tensor,
-        one_f32: torch.Tensor,
         act_gscale: torch.Tensor,
         gate_fp8: torch.Tensor,
         gate_scale: torch.Tensor,
@@ -431,15 +430,15 @@ class _CombineAndMixNVFP4Runner:
             streams=4,
             hidden_size=2560,
             zero_centered=False,
-            global_scale=_NVFP4_HC_ACT_GSCALE,
+            global_scale=self.norm_act_gscale,
         )
         torch.ops.aten._scaled_mm_v2.out(
             norm_val_tile.view(torch.float4_e2m1fn_x2),
             down_val.view(torch.float4_e2m1fn_x2).t(),
-            [norm_sf_tile.view(torch.float8_e4m3fn), down_alpha],
+            [norm_sf_tile.view(torch.float8_e4m3fn)],
             _NVFP4_MM_RECIPES,
             _NVFP4_MM_SWIZZLES,
-            [down_sf.view(torch.float8_e4m3fn), one_f32],
+            [down_sf.view(torch.float8_e4m3fn)],
             _NVFP4_MM_RECIPES,
             _NVFP4_MM_SWIZZLES,
             None,
@@ -479,7 +478,7 @@ class _CombineAndMixNVFP4Runner:
             BM=64,
             BH=64,
             BK=64,
-            NORM_INV_GSCALE=1.0 / _NVFP4_HC_ACT_GSCALE,
+            NORM_INV_GSCALE=1.0 / self.norm_act_gscale,
             EMIT_NVFP4=self.emit_nvfp4,
             num_warps=4,
             num_stages=3,
@@ -493,8 +492,6 @@ class _CombineAndMixNVFP4Runner:
         norm_gain: torch.Tensor,
         down_val: torch.Tensor,
         down_sf: torch.Tensor,
-        down_alpha: torch.Tensor,
-        one_f32: torch.Tensor,
         act_gscale: torch.Tensor,
         gate_fp8: torch.Tensor,
         gate_scale: torch.Tensor,
@@ -519,8 +516,6 @@ class _CombineAndMixNVFP4Runner:
                 norm_gain,
                 down_val,
                 down_sf,
-                down_alpha,
-                one_f32,
                 act_gscale,
                 gate_fp8,
                 gate_scale,
@@ -1050,15 +1045,18 @@ class PreparedHyperconnection:
                     if self.tokens % _L2_FP8_TILE_CHUNK_TOKENS == 0
                     else _L2_TILE_CHUNK_TOKENS
                 )
-                nvfp4_weights = _quantize_nvfp4_fp8_pair(
+                down_val, down_sf, norm_act_gscale, act_gscale, gate_fp8, gate_scale = _quantize_nvfp4_fp8_pair(
                     following._module, following.down.weight, following.gate.weight
                 )
                 runner = _CombineAndMixNVFP4Runner(
-                    self, nvfp4_chunk, emit_nvfp4=getattr(self, "_emit_nvfp4", False)
+                    self,
+                    nvfp4_chunk,
+                    norm_act_gscale=norm_act_gscale,
+                    emit_nvfp4=getattr(self, "_emit_nvfp4", False),
                 )
-                runner.warm(device, following.norm_gain, *nvfp4_weights)
+                runner.warm(device, following.norm_gain, down_val, down_sf, act_gscale, gate_fp8, gate_scale)
                 self._combine_mix_nvfp4_runner = runner
-                self._nvfp4_weights = nvfp4_weights
+                self._nvfp4_weights = (down_val, down_sf, act_gscale, gate_fp8, gate_scale)
             elif (
                 self.tokens >= 2 * _L2_TILE_CHUNK_TOKENS
                 and self.tokens % _L2_TILE_CHUNK_TOKENS == 0
@@ -1093,7 +1091,7 @@ class PreparedHyperconnection:
         nvfp4_runner = getattr(self, "_combine_mix_nvfp4_runner", None)
         following = self.following
         if nvfp4_runner is not None:
-            down_val, down_sf, down_alpha, one_f32, act_gscale, gate_fp8, gate_scale = self._nvfp4_weights
+            down_val, down_sf, act_gscale, gate_fp8, gate_scale = self._nvfp4_weights
             device = residual.device
             dtype = residual.dtype
             chunk = nvfp4_runner.chunk_tokens
@@ -1124,8 +1122,6 @@ class PreparedHyperconnection:
                 following.norm_gain,
                 down_val,
                 down_sf,
-                down_alpha,
-                one_f32,
                 act_gscale,
                 gate_fp8,
                 gate_scale,
