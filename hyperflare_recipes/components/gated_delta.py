@@ -432,9 +432,12 @@ class PreparedGDN:
                             for key in ("in_proj_qkvz", "in_proj_ba"))):
                 from hyperflare_recipes.components.linear import ParallelProjections
 
-                self.parallel_projections = ParallelProjections(
-                    self.projections["in_proj_qkvz"], self.projections["in_proj_ba"],
-                    session=session, workspace=projection_workspace)
+                if ParallelProjections.supports(
+                    self.projections["in_proj_qkvz"], self.projections["in_proj_ba"]
+                ):
+                    self.parallel_projections = ParallelProjections(
+                        self.projections["in_proj_qkvz"], self.projections["in_proj_ba"],
+                        session=session, workspace=projection_workspace)
         self.partitions = partitions
         if partitions is not None:
             self.sequences_by_role = tuple(

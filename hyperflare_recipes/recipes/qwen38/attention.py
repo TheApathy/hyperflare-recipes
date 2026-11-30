@@ -437,9 +437,12 @@ class PreparedAttention:
             self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
 
         register_finalizer(session, refresh, workspace=workspace)
+        from b12x.gemm.blockscaled._linear import NVFP4LinearWeight
+
         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
                       and workspace is projection_workspace
                       and all(isinstance(self.projections[key], QuantizedProjection)
+                              and not isinstance(self.projections[key].weight, NVFP4LinearWeight)
                               for key in ("qkv_proj", "indexer.index_qk_proj")))
         # SM103 attends QSA's selection with Triton kernels: prefill chunks in one pass and
         # decode-sized rows split across programs. Rows between, and rows whose selection
